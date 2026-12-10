@@ -1,0 +1,6 @@
+/target/
+/Audio/
+/Video/
+/.bili-part-*
+__pycache__/
+*.pyc
