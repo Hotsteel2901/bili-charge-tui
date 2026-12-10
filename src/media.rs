@@ -1,0 +1,373 @@
+use crate::{
+    api::{matches_duration, Api, REF, UA},
+    Cancel, Choice, Mode, Part,
+};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use reqwest::{header::REFERER, redirect::Policy};
+use serde_json::Value;
+use std::{
+    ffi::OsStr,
+    fs::{self, File},
+    future::Future,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+pub fn filename(p: &Part) -> String {
+    let mut s = String::new();
+    for c in p.title.chars() {
+        if s.len() + c.len_utf8() > 125 {
+            break;
+        }
+        if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '·' | '（' | '）') {
+            s.push(c)
+        } else {
+            s.push('_')
+        }
+    }
+    format!("{}-P{:02}-{}", p.bv, p.n, s.trim())
+}
+struct Expired;
+impl std::fmt::Debug for Expired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "媒体地址失效")
+    }
+}
+impl std::fmt::Display for Expired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "媒体地址失效或被 CDN 拒绝")
+    }
+}
+impl std::error::Error for Expired {}
+async fn guarded<T>(f: impl Future<Output = T>, stop: &Cancel) -> Result<T> {
+    tokio::pin!(f);
+    loop {
+        stop.check()?;
+        tokio::select! {x=&mut f=>return Ok(x),_=tokio::time::sleep(Duration::from_millis(70))=>{}}
+    }
+}
+struct Transfer<'a> {
+    api: &'a Api,
+    client: reqwest::Client,
+    stop: &'a Cancel,
+}
+impl Transfer<'_> {
+    async fn fetch(&self, s: &str, path: &Path, progress: &mut impl FnMut(String)) -> Result<()> {
+        let mut u = self.api.validate_media(s)?;
+        for _ in 0..5 {
+            let res = guarded(
+                self.client.get(u.clone()).header(REFERER, REF).send(),
+                self.stop,
+            )
+            .await?
+            .map_err(|_| anyhow!("CDN 连接失败或超时"))?;
+            let status = res.status();
+            if [401, 403, 410].contains(&status.as_u16()) {
+                return Err(Expired.into());
+            }
+            if status.is_redirection() {
+                let loc = res
+                    .headers()
+                    .get("Location")
+                    .and_then(|v| v.to_str().ok())
+                    .context("无效媒体跳转")?;
+                u = self.api.validate_media(u.join(loc)?.as_str())?;
+                continue;
+            }
+            ensure!(status.is_success(), "媒体 HTTP {}", status.as_u16());
+            let total = res.content_length();
+            let mut r = res;
+            let mut f = File::create(path)?;
+            let mut n = 0u64;
+            let start = Instant::now();
+            let mut last = None;
+            loop {
+                let b = guarded(r.chunk(), self.stop)
+                    .await?
+                    .map_err(|_| anyhow!("媒体传输中断"))?;
+                let Some(buf) = b else { break };
+                f.write_all(&buf)?;
+                n += buf.len() as u64;
+                if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(180)) {
+                    let speed = n as f64 / start.elapsed().as_secs_f64().max(0.001) / 1024.;
+                    progress(format!(
+                        "{} {:.0} KiB/s · {} KiB",
+                        total
+                            .filter(|t| *t > 0)
+                            .map_or("传输中".into(), |t| format!(
+                                "{}%",
+                                n.saturating_mul(100) / t
+                            )),
+                        speed,
+                        n / 1024
+                    ));
+                    last = Some(Instant::now())
+                }
+            }
+            ensure!(n > 0 && total.is_none_or(|t| t == n), "下载不完整");
+            f.sync_all()?;
+            return Ok(());
+        }
+        bail!("媒体跳转次数过多")
+    }
+}
+fn run<I, S>(exe: &str, args: I, stdout: Stdio, stop: &Cancel) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    stop.check()?;
+    let mut child = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("不能启动 {exe}，请安装 FFmpeg"))?;
+    loop {
+        if let Err(e) = stop.check() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        if let Some(s) = child.try_wait()? {
+            ensure!(s.success(), "{exe} 处理失败（退出码 {:?}）", s.code());
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(35))
+    }
+}
+const FORMATS: &str = "mov,matroska,webm,mp3,flac,aac";
+fn probe(path: &Path, expected: u64, kind: &str, codec: Option<&str>, stop: &Cancel) -> Result<()> {
+    let f = tempfile::tempfile()?;
+    let args = [
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        FORMATS,
+        "-show_entries",
+        "stream=codec_type,codec_name:format=duration",
+        "-of",
+        "json",
+    ]
+    .map(OsStr::new);
+    run(
+        "ffprobe",
+        args.into_iter().chain([path.as_os_str()]),
+        Stdio::from(f.try_clone()?),
+        stop,
+    )?;
+    use std::io::Seek;
+    let mut file = f;
+    file.rewind()?;
+    let d: Value = serde_json::from_reader(file).context("媒体校验失败")?;
+    let ss = d["streams"].as_array().context("媒体没有轨道")?;
+    let has = |k: &str| ss.iter().any(|s| s["codec_type"] == k);
+    ensure!(
+        match kind {
+            "audio" => has("audio"),
+            "video" => has("video"),
+            "mux" => has("audio") && has("video"),
+            "mp3" => ss.len() == 1 && ss[0]["codec_name"] == "mp3" && has("audio"),
+            _ => false,
+        },
+        "落盘前校验失败：轨道不匹配"
+    );
+    if let Some(c) = codec {
+        let c = c.to_ascii_lowercase();
+        let expected = match c.split('.').next().unwrap_or("") {
+            "avc1" | "avc3" | "h264" => "h264",
+            "hev1" | "hvc1" | "dvhe" | "dvh1" | "hevc" => "hevc",
+            "av01" | "av1" => "av1",
+            "vp09" | "vp9" => "vp9",
+            "mp4a" | "aac" => "aac",
+            "ec-3" | "eac3" => "eac3",
+            "ac-3" | "ac3" => "ac3",
+            "flac" => "flac",
+            "opus" => "opus",
+            _ => bail!("无法核验所选编码 {c}，未落盘"),
+        };
+        ensure!(
+            ss.iter()
+                .any(|s| s["codec_type"] == kind && s["codec_name"] == expected),
+            "媒体实际编码与所选轨道不符"
+        );
+    }
+    let s = d["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.);
+    ensure!(matches_duration(s, expected), "落盘前校验失败：时长不符");
+    Ok(())
+}
+fn dir(root: &Path, name: &str) -> Result<PathBuf> {
+    let d = root.join(name);
+    match fs::create_dir(&d) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    ensure!(
+        fs::symlink_metadata(&d)?.is_dir(),
+        "拒绝使用符号链接或非目录输出位置"
+    );
+    Ok(d)
+}
+fn publish(src: &Path, dir: &Path, name: &str, ext: &str) -> Result<PathBuf> {
+    for i in 0..10000 {
+        let f = if i == 0 {
+            format!("{name}.{ext}")
+        } else {
+            format!("{name} ({i}).{ext}")
+        };
+        let dest = dir.join(f);
+        match fs::hard_link(src, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => bail!("无法无覆盖地提交产物，请选择支持硬链接的本地文件系统"),
+        }
+    }
+    bail!("同名文件过多")
+}
+pub fn download(
+    api: &Api,
+    p: &Part,
+    choice: &Choice,
+    root: &Path,
+    stop: &Cancel,
+    mut update: impl FnMut(String),
+) -> Result<Vec<PathBuf>> {
+    ensure!(crate::api::bv(&p.bv), "非法稿件编号");
+    stop.check()?;
+    fs::create_dir_all(root)?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".bili-part-")
+        .tempdir_in(root)?;
+    let a = tmp.path().join("audio.bin");
+    let v = tmp.path().join("video.bin");
+    let api = api.clone().nav()?;
+    stop.check()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let transfer = Transfer {
+        api: &api,
+        client: reqwest::Client::builder()
+            .user_agent(UA)
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(35))
+            .build()?,
+        stop,
+    };
+    for attempt in 0..=1 {
+        stop.check()?;
+        update("正在重新核验权限与所选品质".into());
+        let t = api.tracks(p)?;
+        let (video, audio) = choice.select(&t)?;
+        let res: Result<()> = rt.block_on(async {
+            transfer
+                .fetch(&audio.url, &a, &mut |m| update(format!("音轨 {m}")))
+                .await?;
+            if let Some(t) = video {
+                transfer
+                    .fetch(&t.url, &v, &mut |m| update(format!("视频轨 {m}")))
+                    .await?
+            }
+            Ok(())
+        });
+        match res {
+            Err(e) if e.is::<Expired>() && attempt == 0 => {
+                update("地址失效，重新获取一次".into());
+                continue;
+            }
+            x => {
+                x?;
+                break;
+            }
+        }
+    }
+    update("正在校验媒体".into());
+    probe(&a, p.seconds, "audio", Some(&choice.audio.codec), stop)?;
+    if choice.mode != Mode::Audio {
+        probe(
+            &v,
+            p.seconds,
+            "video",
+            choice.video.as_ref().map(|q| q.codec.as_str()),
+            stop,
+        )?
+    }
+    let av = tmp.path().join("film.mkv");
+    let mp = tmp.path().join("sound.mp3");
+    let mut staged = vec![];
+    let args = [
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-xerror",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        FORMATS,
+        "-i",
+    ]
+    .map(OsStr::new);
+    if choice.mode != Mode::Video {
+        update("FFmpeg 转 MP3".into());
+        run(
+            "ffmpeg",
+            args.into_iter()
+                .chain([a.as_os_str()])
+                .chain(["-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-q:a", "2"].map(OsStr::new))
+                .chain([mp.as_os_str()]),
+            Stdio::null(),
+            stop,
+        )?;
+        probe(&mp, p.seconds, "mp3", None, stop)?;
+        staged.push((&mp, dir(root, "Audio")?, "mp3"))
+    }
+    if choice.mode != Mode::Audio {
+        update("FFmpeg 无损合并音视频".into());
+        run(
+            "ffmpeg",
+            args.into_iter()
+                .chain([v.as_os_str()])
+                .chain(
+                    [
+                        "-protocol_whitelist",
+                        "file",
+                        "-format_whitelist",
+                        FORMATS,
+                        "-i",
+                    ]
+                    .map(OsStr::new),
+                )
+                .chain([a.as_os_str()])
+                .chain(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"].map(OsStr::new))
+                .chain([av.as_os_str()]),
+            Stdio::null(),
+            stop,
+        )?;
+        probe(&av, p.seconds, "mux", None, stop)?;
+        staged.push((&av, dir(root, "Video")?, "mkv"))
+    }
+    let mut outputs = vec![];
+    let name = filename(p);
+    for (f, d, e) in staged {
+        match stop.check().and_then(|_| publish(f, &d, &name, e)) {
+            Ok(p) => outputs.push(p),
+            Err(e) => {
+                for p in outputs {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(outputs)
+}

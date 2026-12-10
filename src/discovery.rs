@@ -1,0 +1,387 @@
+//! Ordinary space submissions are an index, not an authoritative charging catalogue.
+use crate::{
+    api::{bv, data, flag, num, params, Api},
+    clean, Cancel, Owner, Part,
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::Value as V;
+use std::{collections::HashSet, thread, time::Duration};
+use url::Url;
+pub fn short(u: &Url) -> bool {
+    matches!(u.host_str(), Some("b23.tv" | "bili2233.cn"))
+}
+pub fn url_ok(u: &Url) -> Result<()> {
+    ensure!(
+        matches!(u.scheme(), "https" | "http")
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.port().is_none()
+            && (short(u)
+                || matches!(
+                    u.host_str(),
+                    Some(
+                        "space.bilibili.com"
+                            | "www.bilibili.com"
+                            | "m.bilibili.com"
+                            | "bilibili.com"
+                    )
+                )),
+        "只接受 B 站空间、视频或官方短链"
+    );
+    Ok(())
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Input {
+    Space(u64),
+    Bv(String),
+    Av(u64),
+}
+pub fn parse(s: &str, api: &Api) -> Result<Input> {
+    let s = s.trim();
+    if bv(s) {
+        return Ok(Input::Bv(s.into()));
+    }
+    let mut u = Url::parse(s).context("请输入完整链接或 BV 号")?;
+    url_ok(&u)?;
+    if u.scheme() == "http" {
+        u.set_scheme("https")
+            .map_err(|_| anyhow::anyhow!("无效协议"))?
+    }
+    if short(&u) {
+        u = api.short_target(&u)?
+    }
+    let mut paths = u
+        .path_segments()
+        .context("无效地址")?
+        .filter(|s| !s.is_empty());
+    if u.host_str() == Some("space.bilibili.com") {
+        return Ok(Input::Space(
+            paths
+                .next()
+                .and_then(|v| v.parse().ok())
+                .filter(|v| *v > 0)
+                .context("无效 UID")?,
+        ));
+    }
+    ensure!(paths.next() == Some("video"), "不是投稿视频链接");
+    let id = paths.next().context("缺少视频编号")?;
+    if bv(id) {
+        return Ok(Input::Bv(id.into()));
+    }
+    if let Some(s) = id.strip_prefix("av") {
+        return Ok(Input::Av(
+            s.parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .context("无效 av 号")?,
+        ));
+    }
+    bail!("无效 BV/av 号")
+}
+#[derive(Clone)]
+pub struct Video {
+    pub owner: Owner,
+    pub parts: Vec<Part>,
+    bv: String,
+}
+fn view(api: &Api, id: &Input) -> Result<Video> {
+    let kv = match id {
+        Input::Bv(s) => ("bvid", s.clone()),
+        Input::Av(n) => ("aid", n.to_string()),
+        _ => bail!("无视频编号"),
+    };
+    let v = api.get("/x/web-interface/wbi/view", Some(params(&[kv])))?;
+    let d = data(&v)?;
+    let b = d["bvid"]
+        .as_str()
+        .filter(|x| bv(x))
+        .context("详情缺少 BV")?;
+    let aid = num(&d["aid"]).context("缺少 aid")?;
+    ensure!(
+        match id {
+            Input::Bv(x) => x == b,
+            Input::Av(x) => *x == aid,
+            _ => false,
+        },
+        "详情稿件编号不匹配"
+    );
+    let owner = Owner {
+        uid: num(&d["owner"]["mid"]).context("缺少 UID")?,
+        name: clean(d["owner"]["name"].as_str().context("缺少昵称")?),
+    };
+    let pages = d["pages"].as_array().context("详情缺少分 P")?;
+    let mut parts = vec![];
+    for pp in pages {
+        let n = num(&pp["page"]).context("缺少分 P 序号")?;
+        let title = clean(d["title"].as_str().context("缺少标题")?);
+        let title = if pages.len() > 1 {
+            format!(
+                "{title} · P{n} {}",
+                clean(pp["part"].as_str().unwrap_or(""))
+            )
+        } else {
+            title
+        };
+        parts.push(Part {
+            bv: b.to_string(),
+            aid,
+            cid: num(&pp["cid"]).context("缺少 CID")?,
+            n,
+            title,
+            seconds: num(&pp["duration"]).unwrap_or(0),
+            date: d["pubdate"].as_i64().unwrap_or(0),
+        });
+    }
+    ensure!(!parts.is_empty(), "详情没有分 P");
+    Ok(Video {
+        owner,
+        parts,
+        bv: b.to_owned(),
+    })
+}
+fn list(api: &Api, uid: u64, pn: u64) -> Result<V> {
+    let r = api.get(
+        "/x/space/wbi/arc/search",
+        Some(params(&[
+            ("mid", uid.to_string()),
+            ("pn", pn.to_string()),
+            ("ps", "30".into()),
+            ("order", "pubdate".into()),
+            ("tid", "0".into()),
+        ])),
+    )?;
+    let d = data(&r)?;
+    ensure!(
+        flag(&d["is_risk"]) != Some(true)
+            && num(&d["gaia_res_type"]).unwrap_or(0) == 0
+            && d.get("v_voucher")
+                .and_then(V::as_str)
+                .unwrap_or("")
+                .is_empty(),
+        "平台要求验证，已停止分页"
+    );
+    ensure!(d["list"]["vlist"].is_array(), "响应缺少投稿列表");
+    Ok(d.clone())
+}
+pub struct Source {
+    pub owner: Owner,
+    seed: Option<Video>,
+    first: Option<V>,
+}
+pub fn identify(api: &Api, input: Input) -> Result<Source> {
+    if let Input::Space(uid) = input {
+        let page = list(api, uid, 1);
+        let name = page
+            .as_ref()
+            .ok()
+            .and_then(|d| d["list"]["vlist"].as_array())
+            .and_then(|a| a.iter().find(|v| num(&v["mid"]) == Some(uid)))
+            .and_then(|v| v["author"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(clean);
+        let name = match name {
+            Some(n) => n,
+            None => {
+                let r = api.get(
+                    "/x/web-interface/card",
+                    Some(params(&[("mid", uid.to_string())])),
+                )?;
+                let c = &data(&r)?["card"];
+                ensure!(num(&c["mid"]) == Some(uid), "空间身份未核实");
+                clean(
+                    c["name"]
+                        .as_str()
+                        .context("未取得昵称，试用该 UP 的视频链接")?,
+                )
+            }
+        };
+        return Ok(Source {
+            owner: Owner { uid, name },
+            seed: None,
+            first: page.ok(),
+        });
+    }
+    let seed = view(api, &input)?;
+    Ok(Source {
+        owner: seed.owner.clone(),
+        seed: Some(seed),
+        first: None,
+    })
+}
+#[derive(Default, Clone)]
+pub struct Report {
+    pub parts: Vec<Part>,
+    pub warnings: Vec<String>,
+    pub pages: u64,
+    pub ended: bool,
+}
+impl Report {
+    pub fn summary(&self) -> String {
+        format!(
+            "结果可能不全 · {}页 / {}个充电分P · {}{}",
+            self.pages,
+            self.parts.len(),
+            if self.ended {
+                "普通投稿索引已翻完；不是充电总目录"
+            } else {
+                "普通投稿分页未完成"
+            },
+            if self.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}处待核实", self.warnings.len())
+            }
+        )
+    }
+}
+fn expand(api: &Api, v: Video, hint: bool, rep: &mut Report, stop: &Cancel) -> Result<()> {
+    let mut ids = HashSet::new();
+    for p in v.parts {
+        stop.check()?;
+        if !ids.insert(p.cid) {
+            continue;
+        }
+        match api.exclusive(&p) {
+            Ok(true) => rep.parts.push(p),
+            Ok(false) if !hint => {}
+            Ok(false) => rep
+                .warnings
+                .push(format!("{} P{} 列表标为充电，播放器未确认", p.bv, p.n)),
+            Err(e) => {
+                rep.warnings.push(format!(
+                    "{} P{} {}：{}",
+                    p.bv,
+                    p.n,
+                    if hint {
+                        "充电候选，状态待核实"
+                    } else {
+                        "分类未知"
+                    },
+                    e
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+pub fn discover(
+    api: &Api,
+    mut src: Source,
+    stop: &Cancel,
+    mut update: impl FnMut(&Report),
+) -> Result<Report> {
+    let mut rep = Report::default();
+    let uid = src.owner.uid;
+    let mut processed = HashSet::new();
+    let mut listed = HashSet::new();
+    if let Some(v) = src.seed.take() {
+        processed.insert(v.bv.clone());
+        if let Err(e) = expand(api, v, false, &mut rep, stop) {
+            rep.warnings.push(e.to_string());
+            return Ok(rep);
+        }
+        update(&rep)
+    }
+    let mut count = None;
+    let mut consistent = true;
+    for pn in 1..=1000 {
+        if stop.check().is_err() {
+            rep.warnings.push("已取消分页".into());
+            return Ok(rep);
+        }
+        let d = match src
+            .first
+            .take()
+            .map(Ok)
+            .unwrap_or_else(|| list(api, uid, pn))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                rep.warnings.push(format!("第 {pn} 页：{e}"));
+                break;
+            }
+        };
+        let vl = d["list"]["vlist"].as_array().context("缺少 vlist")?;
+        rep.pages = pn;
+        let c = num(&d["page"]["count"]);
+        if let (Some(a), Some(b)) = (count, c) {
+            if a != b {
+                consistent = false;
+                rep.warnings.push("翻页期间普通投稿总数发生变化".into())
+            }
+        }
+        count = c;
+        let before = listed.len();
+        for item in vl {
+            if stop.check().is_err() {
+                rep.warnings.push("已取消分页".into());
+                return Ok(rep);
+            }
+            let hint = flag(&item["is_charging_arc"]) == Some(true);
+            let id = if let Some(b) = item["bvid"].as_str().filter(|s| bv(s)) {
+                Input::Bv(b.into())
+            } else if let Some(a) = num(&item["aid"]) {
+                Input::Av(a)
+            } else {
+                rep.warnings.push("索引有未标识的稿件".into());
+                continue;
+            };
+            let key = match &id {
+                Input::Av(a) => format!("av{a}"),
+                Input::Bv(b) => b.clone(),
+                _ => unreachable!(),
+            };
+            let count_key = num(&item["aid"]).map_or_else(|| key.clone(), |n| format!("av{n}"));
+            if !listed.insert(count_key) || processed.contains(&key) {
+                continue;
+            }
+            // A negative list hint isn't proof of a non-exclusive video: query player metadata.
+            match view(api, &id) {
+                Ok(v) if v.owner.uid == uid && processed.insert(v.bv.clone()) => {
+                    if let Err(e) = expand(api, v, hint, &mut rep, stop) {
+                        rep.warnings.push(e.to_string());
+                        return Ok(rep);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => rep.warnings.push(format!(
+                    "{key} {}：{e}",
+                    if hint {
+                        "充电候选，详情不可见"
+                    } else {
+                        "详情不可核实"
+                    }
+                )),
+            };
+            update(&rep);
+            if !api.is_fixture() {
+                thread::sleep(Duration::from_millis(160))
+            }
+        }
+        update(&rep);
+        if let Some(c) = count {
+            if listed.len() as u64 >= c {
+                rep.ended = consistent && listed.len() as u64 == c;
+                if !rep.ended {
+                    rep.warnings.push("计数不一致，不能确认索引终点".into())
+                }
+                break;
+            }
+        }
+        if vl.is_empty() || listed.len() == before {
+            rep.warnings.push(
+                if vl.is_empty() {
+                    "空页但计数缺失或未达标"
+                } else {
+                    "页内容重复，提前停止"
+                }
+                .into(),
+            );
+            break;
+        }
+        if pn == 1000 {
+            rep.warnings.push("达到分页保护上限".into())
+        }
+    }
+    Ok(rep)
+}
