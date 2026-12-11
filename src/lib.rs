@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod discovery;
 pub mod media;
+mod space_feed;
 pub mod ui;
 use anyhow::{bail, Result};
 use std::sync::{

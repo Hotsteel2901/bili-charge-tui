@@ -35,8 +35,28 @@ pub fn http() -> Result<Client> {
         .timeout(Duration::from_secs(15))
         .build()?)
 }
+#[derive(Debug)]
+pub struct Risk(String);
+impl std::fmt::Display for Risk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+impl std::error::Error for Risk {}
+pub fn check_risk(d: &V) -> Result<()> {
+    if flag(&d["is_risk"]) == Some(true)
+        || num(&d["gaia_res_type"]).unwrap_or(0) != 0
+        || d["v_voucher"].as_str().is_some_and(|v| !v.is_empty())
+    {
+        return Err(Risk("平台要求验证；保留现有结果，停止所有来源".into()).into());
+    }
+    Ok(())
+}
 pub fn json(r: reqwest::blocking::Response) -> Result<V> {
     let s = r.status();
+    if matches!(s.as_u16(), 412 | 429) {
+        return Err(Risk(format!("站点 HTTP {}，停止请求", s.as_u16())).into());
+    }
     ensure!(s.is_success(), "站点 HTTP {}", s.as_u16());
     let mut bytes = vec![];
     r.take(4 * 1024 * 1024 + 1)
@@ -52,6 +72,7 @@ pub fn data(v: &V) -> Result<&V> {
             .filter(|x| x.is_object())
             .context("响应缺少 data"),
         Some(-10403) | Some(-403) => bail!("服务端拒绝访问（权限或限制）"),
+        Some(x @ (-352 | -412 | -509)) => Err(Risk(format!("站点 API 代码 {x}，停止请求")).into()),
         Some(x) => bail!("站点 API 代码 {x}"),
         None => bail!("响应缺少状态码"),
     }
@@ -110,10 +131,25 @@ fn sign(mut p: BTreeMap<String, String>, key: &str) -> String {
             .as_secs()
             .to_string(),
     );
-    // All parameters set by this client are numeric or ASCII protocol constants.
+    // Canonical encoding for new protocol constants and opaque server cursors.
+    fn enc(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            if matches!(b, b'!' | b'\'' | b'(' | b')' | b'*') {
+                continue;
+            }
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                out.push(b as char)
+            } else {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+        out
+    }
     let query = p
         .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
+        .map(|(k, v)| format!("{}={}", enc(&k), enc(&v)))
         .collect::<Vec<_>>()
         .join("&");
     format!("{query}&w_rid={:x}", md5::compute(format!("{query}{key}")))

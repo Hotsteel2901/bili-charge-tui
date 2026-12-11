@@ -120,6 +120,21 @@ fn draw(s: &str) -> Result<()> {
     }
     Ok(())
 }
+fn validate_scan_url(url: &Url) -> Result<()> {
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && match url.host_str() {
+                Some("account.bilibili.com") => url.path() == "/h5/account-h5/auth/scan-web",
+                Some("passport.bilibili.com" | "www.bilibili.com") => true,
+                _ => false,
+            },
+        "拒绝非官方登录地址"
+    );
+    Ok(())
+}
 pub fn login() -> Result<()> {
     use std::io::IsTerminal;
     ensure!(
@@ -137,14 +152,7 @@ pub fn login() -> Result<()> {
     let d = data(&v)?;
     let text = d["url"].as_str().context("缺少二维码")?;
     let url = Url::parse(text)?;
-    ensure!(
-        url.scheme() == "https"
-            && matches!(
-                url.host_str(),
-                Some("passport.bilibili.com" | "www.bilibili.com")
-            ),
-        "拒绝非官方登录地址"
-    );
+    validate_scan_url(&url)?;
     let key = d["qrcode_key"]
         .as_str()
         .map(str::to_owned)
@@ -220,5 +228,37 @@ mod tests {
         assert!(c.contains("SESSDATA=stub%2Cvalue%3D") && !c.contains("unrelated"));
         assert!(parse_cookie("SESSDATA=bad\r\nX-Foo:test").is_err());
         assert!(parse_cookie("unrelated=data").is_err())
+    }
+}
+#[cfg(test)]
+mod scan_url_tests {
+    use super::*;
+    #[test]
+    fn validates_current_official_scan_path_not_lookalikes() {
+        for (url, wanted) in [
+            (
+                "https://account.bilibili.com/h5/account-h5/auth/scan-web?qrcode_key=example",
+                true,
+            ),
+            ("https://account.bilibili.com/redirect", false),
+            (
+                "https://account.bilibili.com.evil.example/h5/account-h5/auth/scan-web",
+                false,
+            ),
+            (
+                "http://account.bilibili.com/h5/account-h5/auth/scan-web",
+                false,
+            ),
+            (
+                "https://evil@account.bilibili.com/h5/account-h5/auth/scan-web",
+                false,
+            ),
+            (
+                "https://account.bilibili.com:123/h5/account-h5/auth/scan-web",
+                false,
+            ),
+        ] {
+            assert_eq!(validate_scan_url(&Url::parse(url).unwrap()).is_ok(), wanted);
+        }
     }
 }

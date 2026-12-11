@@ -53,64 +53,108 @@ struct Transfer<'a> {
     client: reqwest::Client,
     stop: &'a Cancel,
 }
+fn content_range(s: &str) -> Result<(u64, u64, u64)> {
+    let (span, total) = s
+        .strip_prefix("bytes ")
+        .and_then(|v| v.split_once('/'))
+        .context("CDN 返回无效 Content-Range")?;
+    let (a, b) = span.split_once('-').context("无法解析媒体范围")?;
+    let (a, b, t) = (a.parse::<u64>()?, b.parse::<u64>()?, total.parse::<u64>()?);
+    ensure!(a <= b && b < t, "CDN 媒体范围越界");
+    Ok((a, b, t))
+}
 impl Transfer<'_> {
     async fn fetch(&self, s: &str, path: &Path, progress: &mut impl FnMut(String)) -> Result<()> {
         let mut u = self.api.validate_media(s)?;
-        for _ in 0..5 {
-            let res = guarded(
-                self.client.get(u.clone()).header(REFERER, REF).send(),
+        let mut redirects = 0;
+        let mut f = File::create(path)?;
+        let mut received = 0u64;
+        let mut known_total = None;
+        let mut last = None;
+        let start = Instant::now();
+        for _ in 0..4096 {
+            let mut r = guarded(
+                self.client
+                    .get(u.clone())
+                    .header(REFERER, REF)
+                    .header(reqwest::header::RANGE, format!("bytes={received}-"))
+                    .send(),
                 self.stop,
             )
             .await?
             .map_err(|_| anyhow!("CDN 连接失败或超时"))?;
-            let status = res.status();
+            let status = r.status();
             if [401, 403, 410].contains(&status.as_u16()) {
                 return Err(Expired.into());
             }
             if status.is_redirection() {
-                let loc = res
+                redirects += 1;
+                ensure!(redirects <= 4, "媒体跳转次数过多");
+                let loc = r
                     .headers()
-                    .get("Location")
+                    .get("location")
                     .and_then(|v| v.to_str().ok())
                     .context("无效媒体跳转")?;
                 u = self.api.validate_media(u.join(loc)?.as_str())?;
                 continue;
             }
-            ensure!(status.is_success(), "媒体 HTTP {}", status.as_u16());
-            let total = res.content_length();
-            let mut r = res;
-            let mut f = File::create(path)?;
-            let mut n = 0u64;
-            let start = Instant::now();
-            let mut last = None;
-            loop {
-                let b = guarded(r.chunk(), self.stop)
-                    .await?
-                    .map_err(|_| anyhow!("媒体传输中断"))?;
-                let Some(buf) = b else { break };
+            let len = r.content_length();
+            let (range_end, total) = match status.as_u16() {
+                206 => {
+                    let (a, b, t) = content_range(
+                        r.headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|x| x.to_str().ok())
+                            .context("206 缺少 Content-Range")?,
+                    )?;
+                    ensure!(
+                        a == received
+                            && known_total.is_none_or(|old| old == t)
+                            && len.is_none_or(|n| n == b - a + 1),
+                        "媒体分段不连续或总长改变"
+                    );
+                    (Some(b + 1), Some(t))
+                }
+                200 if received == 0 => (len, len),
+                _ => bail!("媒体 HTTP {}，未取得可核验的连续数据", status.as_u16()),
+            };
+            known_total = total;
+            while let Some(buf) = guarded(r.chunk(), self.stop)
+                .await?
+                .map_err(|_| anyhow!("媒体传输中断"))?
+            {
+                received = received.checked_add(buf.len() as u64).context("媒体过大")?;
+                ensure!(
+                    range_end.is_none_or(|e| received <= e),
+                    "媒体响应超出声明范围"
+                );
                 f.write_all(&buf)?;
-                n += buf.len() as u64;
                 if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(180)) {
-                    let speed = n as f64 / start.elapsed().as_secs_f64().max(0.001) / 1024.;
+                    let speed = received as f64 / start.elapsed().as_secs_f64().max(0.001) / 1024.;
                     progress(format!(
                         "{} {:.0} KiB/s · {} KiB",
                         total
                             .filter(|t| *t > 0)
                             .map_or("传输中".into(), |t| format!(
                                 "{}%",
-                                n.saturating_mul(100) / t
+                                received.saturating_mul(100) / t
                             )),
                         speed,
-                        n / 1024
+                        received / 1024
                     ));
                     last = Some(Instant::now())
                 }
             }
-            ensure!(n > 0 && total.is_none_or(|t| t == n), "下载不完整");
-            f.sync_all()?;
-            return Ok(());
+            ensure!(
+                received > 0 && range_end.is_none_or(|e| received == e),
+                "媒体分段传输中断"
+            );
+            if total.is_none_or(|t| t == received) {
+                f.sync_all()?;
+                return Ok(());
+            }
         }
-        bail!("媒体跳转次数过多")
+        bail!("DASH 分段超过安全上限")
     }
 }
 fn run<I, S>(exe: &str, args: I, stdout: Stdio, stop: &Cancel) -> Result<()>

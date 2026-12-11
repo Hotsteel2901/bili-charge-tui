@@ -49,3 +49,19 @@ fn video_only_still_contains_both_tracks() {
 fn symlink_output_does_not_escape_or_publish_other_half() {
     run("symlink")
 }
+#[test]
+fn merges_original_videos_from_dynamic_cursor_and_records_provenance() {
+    run("dynamic")
+}
+#[test]
+fn dynamic_denial_preserves_prior_results() {
+    run("dynamic-partial")
+}
+#[test]
+fn repeated_opaque_dynamic_cursor_is_not_end_of_catalogue() {
+    run("dynamic-loop")
+}
+#[test]
+fn disjoint_media_ranges_are_not_written_as_success() {
+    run("bad-range")
+}

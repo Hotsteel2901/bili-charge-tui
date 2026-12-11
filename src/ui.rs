@@ -238,12 +238,13 @@ impl App {
                     .get(self.b.cursor)
                     .map(|p| {
                         format!(
-                            "{}\n{} / P{} · {} 秒\n{}",
+                            "{}\n{} / P{} · {} 秒\n{} · 来源：{}",
                             p.title,
                             p.bv,
                             p.n,
                             p.seconds,
-                            self.status(&p.key())
+                            self.status(&p.key()),
+                            self.r.source_text(&p.bv)
                         )
                     })
                     .unwrap_or_default(),

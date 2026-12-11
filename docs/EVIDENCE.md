@@ -1,5 +1,7 @@
 # 来源与证据边界
 
+> 这是 2026-12-10 首版记录。修订版本已实测扫码、单视频完整音频和双来源抽样；以 [后续验收](FOLLOWUP.md) 为准。
+
 参考：**KaiHuaDou/BBDownNext @ 985d802b1396c1dfc1fae07c472994c4a205cedd**。通过 git ls-remote 和独立浅克隆的 git rev-parse HEAD 双重核对。这里只采用协议参考和协议常量，自行实现 Rust 流程，不捆绑上游代码或二进制。上游是 [MIT 许可证](https://github.com/KaiHuaDou/BBDownNext/blob/985d802b1396c1dfc1fae07c472994c4a205cedd/LICENSE)。
 
 ## A. 给定单稿：能否取到当前账号的完整 DASH？

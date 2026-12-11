@@ -84,7 +84,7 @@ pub struct Video {
     pub parts: Vec<Part>,
     bv: String,
 }
-fn view(api: &Api, id: &Input) -> Result<Video> {
+pub fn view(api: &Api, id: &Input) -> Result<Video> {
     let kv = match id {
         Input::Bv(s) => ("bvid", s.clone()),
         Input::Av(n) => ("aid", n.to_string()),
@@ -151,15 +151,7 @@ fn list(api: &Api, uid: u64, pn: u64) -> Result<V> {
         ])),
     )?;
     let d = data(&r)?;
-    ensure!(
-        flag(&d["is_risk"]) != Some(true)
-            && num(&d["gaia_res_type"]).unwrap_or(0) == 0
-            && d.get("v_voucher")
-                .and_then(V::as_str)
-                .unwrap_or("")
-                .is_empty(),
-        "平台要求验证，已停止分页"
-    );
+    crate::api::check_risk(d)?;
     ensure!(d["list"]["vlist"].is_array(), "响应缺少投稿列表");
     Ok(d.clone())
 }
@@ -171,6 +163,11 @@ pub struct Source {
 pub fn identify(api: &Api, input: Input) -> Result<Source> {
     if let Input::Space(uid) = input {
         let page = list(api, uid, 1);
+        if let Err(e) = &page {
+            if e.is::<crate::api::Risk>() {
+                return Err(page.unwrap_err());
+            }
+        }
         let name = page
             .as_ref()
             .ok()
@@ -214,11 +211,25 @@ pub struct Report {
     pub warnings: Vec<String>,
     pub pages: u64,
     pub ended: bool,
+    pub feed_started: bool,
+    pub feed_pages: u64,
+    pub feed_ended: bool,
+    pub feed_unknown: usize,
+    pub sources: std::collections::HashMap<String, std::collections::BTreeSet<&'static str>>,
 }
 impl Report {
+    pub fn note_source(&mut self, bv: &str, source: &'static str) {
+        self.sources.entry(bv.into()).or_default().insert(source);
+    }
+    pub fn source_text(&self, bv: &str) -> String {
+        self.sources
+            .get(bv)
+            .map(|s| s.iter().copied().collect::<Vec<_>>().join("、"))
+            .unwrap_or_else(|| "待溯源".into())
+    }
     pub fn summary(&self) -> String {
         format!(
-            "结果可能不全 · {}页 / {}个充电分P · {}{}",
+            "结果可能不全 · {}页 / {}个充电分P · {}{}{}",
             self.pages,
             self.parts.len(),
             if self.ended {
@@ -230,11 +241,31 @@ impl Report {
                 String::new()
             } else {
                 format!(" · {}处待核实", self.warnings.len())
+            },
+            if self.feed_started {
+                format!(
+                    " · 动态{}页{}，{}张卡片待核实",
+                    self.feed_pages,
+                    if self.feed_ended {
+                        "已到末页"
+                    } else {
+                        "未翻完"
+                    },
+                    self.feed_unknown
+                )
+            } else {
+                " · 动态未扫描".into()
             }
         )
     }
 }
-fn expand(api: &Api, v: Video, hint: bool, rep: &mut Report, stop: &Cancel) -> Result<()> {
+pub(crate) fn expand(
+    api: &Api,
+    v: Video,
+    hint: bool,
+    rep: &mut Report,
+    stop: &Cancel,
+) -> Result<()> {
     let mut ids = HashSet::new();
     for p in v.parts {
         stop.check()?;
@@ -247,6 +278,7 @@ fn expand(api: &Api, v: Video, hint: bool, rep: &mut Report, stop: &Cancel) -> R
             Ok(false) => rep
                 .warnings
                 .push(format!("{} P{} 列表标为充电，播放器未确认", p.bv, p.n)),
+            Err(e) if e.is::<crate::api::Risk>() => return Err(e),
             Err(e) => {
                 rep.warnings.push(format!(
                     "{} P{} {}：{}",
@@ -264,17 +296,48 @@ fn expand(api: &Api, v: Video, hint: bool, rep: &mut Report, stop: &Cancel) -> R
     }
     Ok(())
 }
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub archive_pages: u64,
+    pub feed_pages: u64,
+    pub detail_checks_per_source: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            archive_pages: 1000,
+            feed_pages: 50,
+            detail_checks_per_source: usize::MAX,
+        }
+    }
+}
 pub fn discover(
+    api: &Api,
+    src: Source,
+    stop: &Cancel,
+    update: impl FnMut(&Report),
+) -> Result<Report> {
+    discover_limited(api, src, stop, Limits::default(), update)
+}
+pub fn discover_limited(
     api: &Api,
     mut src: Source,
     stop: &Cancel,
+    limits: Limits,
     mut update: impl FnMut(&Report),
 ) -> Result<Report> {
+    ensure!(
+        (1..=1000).contains(&limits.archive_pages)
+            && (1..=50).contains(&limits.feed_pages)
+            && limits.detail_checks_per_source > 0,
+        "无效的扫描上限"
+    );
     let mut rep = Report::default();
     let uid = src.owner.uid;
     let mut processed = HashSet::new();
     let mut listed = HashSet::new();
     if let Some(v) = src.seed.take() {
+        rep.note_source(&v.bv, "输入视频");
         processed.insert(v.bv.clone());
         if let Err(e) = expand(api, v, false, &mut rep, stop) {
             rep.warnings.push(e.to_string());
@@ -284,7 +347,8 @@ pub fn discover(
     }
     let mut count = None;
     let mut consistent = true;
-    for pn in 1..=1000 {
+    let mut detail_checks = 0usize;
+    'archive: for pn in 1..=limits.archive_pages {
         if stop.check().is_err() {
             rep.warnings.push("已取消分页".into());
             return Ok(rep);
@@ -298,6 +362,9 @@ pub fn discover(
             Ok(v) => v,
             Err(e) => {
                 rep.warnings.push(format!("第 {pn} 页：{e}"));
+                if e.is::<crate::api::Risk>() {
+                    return Ok(rep);
+                }
                 break;
             }
         };
@@ -332,18 +399,31 @@ pub fn discover(
                 _ => unreachable!(),
             };
             let count_key = num(&item["aid"]).map_or_else(|| key.clone(), |n| format!("av{n}"));
+            if processed.contains(&key) {
+                rep.note_source(&key, "空间投稿");
+            }
             if !listed.insert(count_key) || processed.contains(&key) {
                 continue;
             }
+            if detail_checks >= limits.detail_checks_per_source {
+                rep.warnings.push("普通投稿达到本次详情核验预算".into());
+                break 'archive;
+            }
+            detail_checks += 1;
             // A negative list hint isn't proof of a non-exclusive video: query player metadata.
             match view(api, &id) {
                 Ok(v) if v.owner.uid == uid && processed.insert(v.bv.clone()) => {
+                    rep.note_source(&v.bv, "空间投稿");
                     if let Err(e) = expand(api, v, hint, &mut rep, stop) {
                         rep.warnings.push(e.to_string());
                         return Ok(rep);
                     }
                 }
                 Ok(_) => {}
+                Err(e) if e.is::<crate::api::Risk>() => {
+                    rep.warnings.push(format!("{key}：{e}"));
+                    return Ok(rep);
+                }
                 Err(e) => rep.warnings.push(format!(
                     "{key} {}：{e}",
                     if hint {
@@ -379,8 +459,21 @@ pub fn discover(
             );
             break;
         }
-        if pn == 1000 {
+        if pn == limits.archive_pages {
             rep.warnings.push("达到分页保护上限".into())
+        }
+    }
+    if api.logged {
+        if let Err(e) = crate::space_feed::enrich(
+            api,
+            uid,
+            &mut rep,
+            &mut processed,
+            stop,
+            &mut update,
+            limits,
+        ) {
+            rep.warnings.push(format!("空间动态：{e}"));
         }
     }
     Ok(rep)

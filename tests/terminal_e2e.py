@@ -19,7 +19,7 @@ import time
 import urllib.parse as U
 
 BINS, CASE = sys.argv[1:3]
-BVS = ["BV1aaaaaaaaa", "BV1bbbbbbbbb", "BV1ccccccccc", "BV1ddddddddd"]
+BVS = ["BV1aaaaaaaaa", "BV1bbbbbbbbb", "BV1ccccccccc", "BV1ddddddddd","BV1eeeeeeeee","BV1fffffffff"]
 CLOCK = time.monotonic
 MIX = "a"*32
 CODECS = ("avc1.4d401f", "av01.0.05M.08")
@@ -52,6 +52,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/x/"):
             digest=q.pop("w_rid")
             assert digest==hashlib.md5((U.urlencode(sorted(q.items()))+MIX).encode()).hexdigest()
+        if path.endswith("/feed/space"):
+            assert q["host_mid"]=="42" and q["page_size"]=="20"
+            cursor=q.get("offset","");s.feeds.append(cursor)
+            if CASE not in ("dynamic","dynamic-partial","dynamic-loop"):return self.ok({"items":[],"has_more":False})
+            def card(bv,did,mid=42):
+                return {"id_str":did,"type":"DYNAMIC_TYPE_AV","modules":{"module_author":{"mid":mid},"module_dynamic":{"major":{"type":"MAJOR_TYPE_ARCHIVE","archive":{"bvid":bv}}}}}
+            if not cursor:
+                return self.ok({"items":[card(BVS[0],"98"),card(BVS[4],"97"),card(BVS[4],"96")],"offset":"A+_=/9","has_more":True})
+            assert cursor=="A+_=/9"
+            if CASE=="dynamic-partial":return self.reply({"code":-352,"message":"stop all"})
+            if CASE=="dynamic-loop":return self.ok({"items":[card(BVS[4],"96")],"offset":cursor,"has_more":True})
+            return self.ok({"items":[card(BVS[5],"95",999),{"id_str":"94","modules":{"module_dynamic":{"major":{"type":"MAJOR_TYPE_BLOCKED"}}}}],"has_more":False})
         if path.endswith("/arc/search"):
             page=int(q["pn"]);s.pages.append(page)
             if page==2 and CASE=="partial":return self.reply({"code":-352,"message":"blocked"})
@@ -61,10 +73,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.endswith("/wbi/view"):
             n=BVS.index(q["bvid"]) if "bvid" in q else int(q["aid"])-1
             ps=[{"cid":10*(n+1)+j,"page":j,"duration":2,"part":"分P"+str(j)} for j in range(1,(3 if n==0 else 2))]
-            return self.ok({"owner":{"mid":42,"name":"测试创作者"},"aid":n+1,"bvid":BVS[n],"title":["../中文长标题"*8,"第二稿","仅对部分账号开放","普通投稿"][n],"pubdate":1700000000,"pages":ps})
+            return self.ok({"owner":{"mid":42,"name":"测试创作者"},"aid":n+1,"bvid":BVS[n],"title":["../中文长标题"*8,"第二稿","仅对部分账号开放","普通投稿","动态独有投稿","其他作者"][n],"pubdate":1700000000,"pages":ps})
         if path.endswith("/wbi/v2"):
             cid=int(q["cid"]);s.classified.append(cid)
-            return self.ok({"is_upower_exclusive":cid<40,"is_upower_play":cid<30,"is_ugc_pay_preview":False})
+            return self.ok({"is_upower_exclusive":(cid<40 or cid==51),"is_upower_play":cid<30,"is_ugc_pay_preview":False})
         if path.endswith("/wbi/playurl"):
             cid=int(q["cid"]);s.plays[cid]+=1;generation=s.plays[cid]
             assert cid in (11,12,21),"no playback call for locked/ordinary video"
@@ -75,13 +87,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.ok({"is_preview":1 if CASE=="preview" and cid==11 else 0,
                 "timelength":300 if CASE=="preview" and cid==12 else 2000,"dash":{"duration":2,"video":video,"audio":[track(30280,"a","mp4a.40.2")]}})
         if path.startswith("/media/"):
+            assert self.headers.get("Range","").startswith("bytes=")
             _,_,cid,typ,n,g=path.split("/");cid=int(cid);s.media.append((cid,typ,int(n),int(g)))
             if CASE=="success" and cid==11 and int(g)==2:return self.reply(b"",403)
             if CASE=="cancel" and cid==11 and int(g)==2:
                 s.hanging.set()
                 s.resume.wait(10)
             if CASE=="broken" and cid==11:return self.reply(b"not valid media")
-            return self.reply(s.blobs["v64" if typ=="v" and n=="64" else typ])
+            blob=s.blobs["v64" if typ=="v" and n=="64" else typ]
+            if CASE=="success":
+                start=int(self.headers["Range"].removeprefix("bytes=").removesuffix("-"));assert start<len(blob)
+                end=len(blob)//2 if start==0 else len(blob)-1
+                return self.reply(blob[start:end+1],206,{"Content-Range":f"bytes {start}-{end}/{len(blob)}"})
+            if CASE=="bad-range" and cid==11:
+                return self.reply(blob[1:],206,{"Content-Range":f"bytes 1-{len(blob)-1}/{len(blob)}"})
+            return self.reply(blob)
         raise AssertionError(path)
 
 class Term:
@@ -123,7 +143,7 @@ def main():
         for typ,src,codec,name in [("a","sine=frequency=400:duration=2","aac","a.m4a"),("v","color=c=blue:s=64x64:r=10:d=2","libx264","v.mp4"),("v64","color=c=blue:s=64x64:r=10:d=2","libaom-av1","v64.mp4")]:
             sp.run(["ffmpeg","-nostdin","-v","error","-filter_threads","1","-f","lavfi","-i",src,"-threads","1","-c",codec,str(tmp/name)],check=True)
         s=Service(("127.0.0.1",0),Handler);s.base="http://127.0.0.1:"+str(s.server_port)
-        s.pages=[];s.classified=[];s.plays=collections.Counter();s.media=[];s.errors=[];s.short=0
+        s.pages=[];s.feeds=[];s.classified=[];s.plays=collections.Counter();s.media=[];s.errors=[];s.short=0
         s.blobs={"a":(tmp/"a.m4a").read_bytes(),"v":(tmp/"v.mp4").read_bytes(),"v64":(tmp/"v64.mp4").read_bytes()};s.hanging=threading.Event();s.resume=threading.Event()
         threading.Thread(target=s.serve_forever,daemon=True).start()
         link="https://b23.tv/test" if CASE!="partial" else "https://space.bilibili.com/42/video"
@@ -138,7 +158,17 @@ def main():
             assert s.pages==[1,2] and s.short==(CASE!="partial")
             assert s.classified.count(11)==1 and s.classified.count(12)==1
             assert t.text("结果可能不全")
+            if CASE.startswith("dynamic"):
+                assert s.feeds==["","A+_=/9"] and s.classified.count(51)==1 and 61 not in s.classified
+                assert t.text("动态独有投稿")
+                if CASE=="dynamic":
+                    assert t.text("已到末页") and t.text("1张卡片待核实")
+                    t.keys(b"?");t.until(lambda:t.text("来源：空间动态、空间投稿"),"candidate provenance")
+                else:
+                    t.keys(b"4");t.until(lambda:t.text("-352" if CASE=="dynamic-partial" else "游标重复"),"partial/repeated cursor")
+                t.finish();assert not s.errors and not s.plays;return
             if CASE=="partial":
+                assert not s.feeds
                 assert t.text("普通投稿分页未完成")
                 t.keys(b"4");t.until(lambda:t.text("-352"),"interruption reason");t.keys(b"1")
             t.keys(b"a");t.keys(b"\r")
@@ -164,7 +194,7 @@ def main():
             if CASE=="cancel":
                 t.until(s.hanging.is_set,"hung CDN body/headers")
                 t.keys(b"x")
-            expected_count={"preview":1,"quality":2,"broken":2,"cancel":2}.get(CASE,3)
+            expected_count={"preview":1,"quality":2,"broken":2,"bad-range":2,"cancel":2}.get(CASE,3)
             t.until(lambda:len(list((out/"Audio").glob("*.mp3")))==expected_count and len(list((out/"Video").glob("*.mkv")))==expected_count-(CASE=="success"),"verified outputs",25)
             if CASE=="cancel":
                 assert not list(out.rglob("*-P01-*中文*"))
@@ -177,6 +207,7 @@ def main():
                 t.keys(b"1");t.keys(b"i");t.keys(b" ");t.keys(b"\r")
                 t.until(lambda:s.plays[11]>=4,"new preflight");time.sleep(.3);t.keys(b"\r")
                 t.until(lambda:len(list((out/"Audio").glob("* (1).mp3")))==1 and len(list((out/"Video").glob("* (1).mkv")))==1,"collision suffix")
+            if CASE=="bad-range":assert not list(out.rglob("*-P01-*中文*")) and t.text("分段不连续")
             if CASE=="quality":
                 assert not any(c==11 for c,k,n,g in s.media) and t.text("所选画质/编码不可用")
             if CASE=="preview":assert not any(c in (11,12) for c,k,n,g in s.media)
