@@ -29,10 +29,8 @@ fn main() -> Result<()> {
     let t = api.tracks(p).context("完整播放权和轨道")?;
     let mut c = Choice::first(&t)?;
     c.mode = Mode::Audio;
-    println!(
-        "正片音轨：{} {}，只取这一个分P的音频",
-        c.audio.id, c.audio.codec
-    );
+    let a = c.audio.as_ref().context("该分 P 没有可验证的音轨")?;
+    println!("正片音轨：{} {}，只取这一个分P的音频", a.id, a.codec);
     let mut stage = String::new();
     let files = download(&api, p, &c, &out, &Cancel::default(), |msg| {
         let kind = msg.split_whitespace().next().unwrap_or("").to_string();

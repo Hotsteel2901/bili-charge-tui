@@ -42,7 +42,7 @@ fn failed_validation_does_not_publish_or_block_next() {
     run("broken")
 }
 #[test]
-fn video_only_still_contains_both_tracks() {
+fn video_only_never_requests_or_exports_audio() {
     run("video")
 }
 #[test]
@@ -64,4 +64,23 @@ fn repeated_opaque_dynamic_cursor_is_not_end_of_catalogue() {
 #[test]
 fn disjoint_media_ranges_are_not_written_as_success() {
     run("bad-range")
+}
+
+#[test]
+fn audio_only_never_requests_or_exports_video() {
+    run("audio")
+}
+#[test]
+fn original_app_share_through_terminal_finds_profile_and_entries() {
+    run("mobile-share")
+}
+
+#[test]
+fn combined_mode_neither_downgrades_nor_fetches_incomplete_rows() {
+    run("missing-required")
+}
+
+#[test]
+fn user_seed_can_add_a_verified_missing_entry_but_not_a_foreign_creator() {
+    run("supplement")
 }

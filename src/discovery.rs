@@ -36,12 +36,68 @@ pub enum Input {
     Bv(String),
     Av(u64),
 }
-pub fn parse(s: &str, api: &Api) -> Result<Input> {
-    let s = s.trim();
-    if bv(s) {
-        return Ok(Input::Bv(s.into()));
+/// Parse the common clipboard forms without interpreting a share caption as an author
+/// or following an arbitrary URL embedded inside another URL's query string.
+fn share_target(text: &str) -> Result<String> {
+    let text = text.trim();
+    ensure!(
+        !text.is_empty() && text.len() <= 16_384,
+        "分享内容为空或过长"
+    );
+    if bv(text) {
+        return Ok(text.into());
     }
-    let mut u = Url::parse(s).context("请输入完整链接或 BV 号")?;
+    let mut found = Vec::new();
+    for word in
+        text.split(|c: char| c.is_whitespace() || "【】《》〈〉（）「」『』“”<>".contains(c))
+    {
+        let token = word
+            .trim_matches(|c: char| "。，；！？,;!()[]".contains(c))
+            .trim_end_matches('.');
+        let candidate = if token.starts_with("https://") || token.starts_with("http://") {
+            Some(token.to_string())
+        } else if token.split_once('/').is_some_and(|(host, _)| {
+            matches!(
+                host,
+                "b23.tv"
+                    | "bili2233.cn"
+                    | "m.bilibili.com"
+                    | "space.bilibili.com"
+                    | "www.bilibili.com"
+                    | "bilibili.com"
+            )
+        }) {
+            Some(format!("https://{token}"))
+        } else {
+            None
+        };
+        if let Some(url) = candidate {
+            ensure!(!url.contains('\\'), "链接包含不支持的分隔符");
+            found.push(url);
+        }
+    }
+    ensure!(
+        found.len() == 1,
+        if found.is_empty() {
+            "未找到 B 站空间或视频链接；请粘贴完整链接或 App 分享文本"
+        } else {
+            "分享文本有多个链接，请只保留一个"
+        }
+    );
+    Ok(found.pop().unwrap_or_default())
+}
+fn uid(s: Option<&str>) -> Result<u64> {
+    s.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .context("无效 UID")
+}
+pub fn parse(s: &str, api: &Api) -> Result<Input> {
+    let raw = share_target(s)?;
+    if bv(&raw) {
+        return Ok(Input::Bv(raw));
+    }
+    let mut u = Url::parse(&raw).context("请输入完整的 B 站空间或视频链接")?;
     url_ok(&u)?;
     if u.scheme() == "http" {
         u.set_scheme("https")
@@ -54,27 +110,19 @@ pub fn parse(s: &str, api: &Api) -> Result<Input> {
         .path_segments()
         .context("无效地址")?
         .filter(|s| !s.is_empty());
-    if u.host_str() == Some("space.bilibili.com") {
-        return Ok(Input::Space(
-            paths
-                .next()
-                .and_then(|v| v.parse().ok())
-                .filter(|v| *v > 0)
-                .context("无效 UID")?,
-        ));
+    let first = paths.next();
+    match (u.host_str(), first) {
+        (Some("space.bilibili.com"), id) => return Ok(Input::Space(uid(id)?)),
+        (Some("m.bilibili.com"), Some("space")) => return Ok(Input::Space(uid(paths.next())?)),
+        (_, Some("video")) => {}
+        _ => bail!("不支持此 B 站路径；请使用个人空间或投稿视频链接"),
     }
-    ensure!(paths.next() == Some("video"), "不是投稿视频链接");
     let id = paths.next().context("缺少视频编号")?;
     if bv(id) {
         return Ok(Input::Bv(id.into()));
     }
     if let Some(s) = id.strip_prefix("av") {
-        return Ok(Input::Av(
-            s.parse::<u64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .context("无效 av 号")?,
-        ));
+        return Ok(Input::Av(uid(Some(s)).context("无效 av 号")?));
     }
     bail!("无效 BV/av 号")
 }
@@ -159,6 +207,18 @@ pub struct Source {
     pub owner: Owner,
     seed: Option<Video>,
     first: Option<V>,
+    extra: Vec<String>,
+}
+impl Source {
+    /// User-supplied candidates only; they are not a third automatic catalogue.
+    pub fn include_videos(&mut self, links: Vec<String>) -> Result<()> {
+        ensure!(
+            links.len() <= 20 && links.iter().all(|s| !s.is_empty() && s.len() <= 16384),
+            "补充链接最多 20 个，且不可为空或过长"
+        );
+        self.extra = links;
+        Ok(())
+    }
 }
 pub fn identify(api: &Api, input: Input) -> Result<Source> {
     if let Input::Space(uid) = input {
@@ -196,6 +256,7 @@ pub fn identify(api: &Api, input: Input) -> Result<Source> {
             owner: Owner { uid, name },
             seed: None,
             first: page.ok(),
+            extra: vec![],
         });
     }
     let seed = view(api, &input)?;
@@ -203,11 +264,13 @@ pub fn identify(api: &Api, input: Input) -> Result<Source> {
         owner: seed.owner.clone(),
         seed: Some(seed),
         first: None,
+        extra: vec![],
     })
 }
 #[derive(Default, Clone)]
 pub struct Report {
     pub parts: Vec<Part>,
+    pub access: std::collections::HashMap<String, crate::api::AccessHint>,
     pub warnings: Vec<String>,
     pub pages: u64,
     pub ended: bool,
@@ -272,10 +335,13 @@ pub(crate) fn expand(
         if !ids.insert(p.cid) {
             continue;
         }
-        match api.exclusive(&p) {
-            Ok(true) => rep.parts.push(p),
-            Ok(false) if !hint => {}
-            Ok(false) => rep
+        match api.classify(&p) {
+            Ok((true, access)) => {
+                rep.access.insert(p.key(), access);
+                rep.parts.push(p)
+            }
+            Ok((false, _)) if !hint => {}
+            Ok((false, _)) => rep
                 .warnings
                 .push(format!("{} P{} 列表标为充电，播放器未确认", p.bv, p.n)),
             Err(e) if e.is::<crate::api::Risk>() => return Err(e),
@@ -344,6 +410,39 @@ pub fn discover_limited(
             return Ok(rep);
         }
         update(&rep)
+    }
+    for (i, raw) in src.extra.into_iter().enumerate() {
+        if stop.check().is_err() {
+            rep.warnings.push("已取消补充链接核验".into());
+            return Ok(rep);
+        }
+        let result = (|| -> Result<()> {
+            let id = parse(&raw, api)?;
+            ensure!(!matches!(id, Input::Space(_)), "应为稿件链接，不能是空间");
+            if let Input::Bv(bv) = &id {
+                if processed.contains(bv) {
+                    rep.note_source(bv, "手动补充");
+                    return Ok(());
+                }
+            }
+            let v = view(api, &id)?;
+            ensure!(v.owner.uid == uid, "投稿者不匹配，已排除");
+            rep.note_source(&v.bv, "手动补充");
+            if processed.insert(v.bv.clone()) {
+                expand(api, v, false, &mut rep, stop)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            rep.warnings.push(format!("补充链接 {}：{e}", i + 1));
+            if e.is::<crate::api::Risk>() {
+                return Ok(rep);
+            }
+        }
+        update(&rep);
+        if !api.is_fixture() {
+            thread::sleep(Duration::from_millis(160))
+        }
     }
     let mut count = None;
     let mut consistent = true;

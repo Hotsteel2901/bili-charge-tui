@@ -70,9 +70,9 @@ pub enum Mode {
 impl Mode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Audio => "仅音频 MP3",
-            Self::Video => "仅成片（含音轨）",
-            Self::Both => "MP3＋成片",
+            Self::Audio => "仅下载音频（MP3）",
+            Self::Video => "仅下载视频（无音轨 MKV）",
+            Self::Both => "视频+音频（合并 MKV + 单独 MP3）",
         }
     }
     pub fn next(self) -> Self {
@@ -88,33 +88,38 @@ impl Mode {
 pub struct Choice {
     pub mode: Mode,
     pub video: Option<Quality>,
-    pub audio: Quality,
+    pub audio: Option<Quality>,
 }
 impl Choice {
     pub fn first(t: &Tracks) -> Result<Self> {
+        anyhow::ensure!(!t.audio.is_empty() || !t.video.is_empty(), "没有音视频轨道");
         Ok(Self {
             mode: Mode::Both,
             video: t.video.first().map(|x| x.q.clone()),
-            audio: t
-                .audio
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("没有音轨"))?
-                .q
-                .clone(),
+            audio: t.audio.first().map(|x| x.q.clone()),
         })
     }
-    pub fn select<'a>(&self, t: &'a Tracks) -> Result<(Option<&'a Track>, &'a Track)> {
-        let a = t
-            .audio
-            .iter()
-            .find(|x| x.q == self.audio)
-            .ok_or_else(|| anyhow::anyhow!("所选音质不可用，请手动重选"))?;
+    pub fn select<'a>(&self, t: &'a Tracks) -> Result<(Option<&'a Track>, Option<&'a Track>)> {
+        let a = if self.mode != Mode::Video {
+            Some(
+                t.audio
+                    .iter()
+                    .find(|x| Some(&x.q) == self.audio.as_ref())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("所选音质不可用，请重选音质或明确切换为仅下载视频")
+                    })?,
+            )
+        } else {
+            None
+        };
         let v = if self.mode != Mode::Audio {
             Some(
                 t.video
                     .iter()
                     .find(|x| Some(&x.q) == self.video.as_ref())
-                    .ok_or_else(|| anyhow::anyhow!("所选画质/编码不可用，请手动重选"))?,
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("所选画质/编码不可用，请重选画质或明确切换为仅下载音频")
+                    })?,
             )
         } else {
             None

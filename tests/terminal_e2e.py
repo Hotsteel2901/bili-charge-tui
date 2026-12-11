@@ -20,6 +20,7 @@ import urllib.parse as U
 
 BINS, CASE = sys.argv[1:3]
 BVS = ["BV1aaaaaaaaa", "BV1bbbbbbbbb", "BV1ccccccccc", "BV1ddddddddd","BV1eeeeeeeee","BV1fffffffff"]
+UID = 3546814607264216 if CASE=="mobile-share" else 42
 CLOCK = time.monotonic
 MIX = "a"*32
 CODECS = ("avc1.4d401f", "av01.0.05M.08")
@@ -44,6 +45,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         u=U.urlsplit(self.path);path=u.path;q=dict(U.parse_qsl(u.query));s=self.server
         assert "Cookie" not in self.headers
+        if path=="/short/eBNbZWZ":
+            assert CASE=="mobile-share"
+            s.short+=1
+            return self.reply(b"",302,{"Location":"https://m.bilibili.com/space/3546814607264216?share_source=copy_link&share_medium=android"})
         if path=="/short/test":
             s.short+=1
             return self.reply(b"",302,{"Location":"https://www.bilibili.com/video/"+BVS[3]})
@@ -53,7 +58,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             digest=q.pop("w_rid")
             assert digest==hashlib.md5((U.urlencode(sorted(q.items()))+MIX).encode()).hexdigest()
         if path.endswith("/feed/space"):
-            assert q["host_mid"]=="42" and q["page_size"]=="20"
+            assert q["host_mid"]==str(UID) and q["page_size"]=="20"
             cursor=q.get("offset","");s.feeds.append(cursor)
             if CASE not in ("dynamic","dynamic-partial","dynamic-loop"):return self.ok({"items":[],"has_more":False})
             def card(bv,did,mid=42):
@@ -65,15 +70,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if CASE=="dynamic-loop":return self.ok({"items":[card(BVS[4],"96")],"offset":cursor,"has_more":True})
             return self.ok({"items":[card(BVS[5],"95",999),{"id_str":"94","modules":{"module_dynamic":{"major":{"type":"MAJOR_TYPE_BLOCKED"}}}}],"has_more":False})
         if path.endswith("/arc/search"):
+            assert q["mid"]==str(UID)
             page=int(q["pn"]);s.pages.append(page)
             if page==2 and CASE=="partial":return self.reply({"code":-352,"message":"blocked"})
             assert page in (1,2)
             ids=[0,0,1] if page==1 else [0,2,3]
-            return self.ok({"list":{"vlist":[{"aid":n+1,"bvid":BVS[n],"mid":42,"author":"测试创作者","is_charging_arc":n<3} for n in ids]},"page":{"count":4}})
+            return self.ok({"list":{"vlist":[{"aid":n+1,"bvid":BVS[n],"mid":UID,"author":"测试创作者","is_charging_arc":n<3} for n in ids]},"page":{"count":4}})
         if path.endswith("/wbi/view"):
             n=BVS.index(q["bvid"]) if "bvid" in q else int(q["aid"])-1
             ps=[{"cid":10*(n+1)+j,"page":j,"duration":2,"part":"分P"+str(j)} for j in range(1,(3 if n==0 else 2))]
-            return self.ok({"owner":{"mid":42,"name":"测试创作者"},"aid":n+1,"bvid":BVS[n],"title":["../中文长标题"*8,"第二稿","仅对部分账号开放","普通投稿","动态独有投稿","其他作者"][n],"pubdate":1700000000,"pages":ps})
+            return self.ok({"owner":{"mid":999 if n==5 else UID,"name":"测试创作者"},"aid":n+1,"bvid":BVS[n],"title":["../中文长标题"*8,"第二稿","仅对部分账号开放","普通投稿","动态独有投稿","其他作者"][n],"pubdate":1700000000,"pages":ps})
         if path.endswith("/wbi/v2"):
             cid=int(q["cid"]);s.classified.append(cid)
             return self.ok({"is_upower_exclusive":(cid<40 or cid==51),"is_upower_play":cid<30,"is_ugc_pay_preview":False})
@@ -84,8 +90,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return {"id":id_,"codecs":codec,"baseUrl":f"{s.base}/media/{cid}/{typ}/{id_}/{generation}","width":64,"height":64,"frame_rate":"10","bandwidth":128000}
             video=[track(80,"v",CODECS[0]),track(64,"v",CODECS[1])]
             if CASE=="quality" and cid==11 and generation>=2:video=video[1:]
+            audio=[track(30280,"a","mp4a.40.2")]
+            # Explicit mode must work both when the unused kind is absent and when it exists.
+            if CASE in ("audio","missing-required") and cid==11:video=[]
+            if (CASE=="video" and cid==11) or (CASE=="missing-required" and cid==12):audio=[]
             return self.ok({"is_preview":1 if CASE=="preview" and cid==11 else 0,
-                "timelength":300 if CASE=="preview" and cid==12 else 2000,"dash":{"duration":2,"video":video,"audio":[track(30280,"a","mp4a.40.2")]}})
+                "timelength":300 if CASE=="preview" and cid==12 else 2000,"dash":{"duration":2,"video":video,"audio":audio}})
         if path.startswith("/media/"):
             assert self.headers.get("Range","").startswith("bytes=")
             _,_,cid,typ,n,g=path.split("/");cid=int(cid);s.media.append((cid,typ,int(n),int(g)))
@@ -109,7 +119,8 @@ class Term:
         self.master,self.slave=pty.openpty()
         fcntl.ioctl(self.slave,termios.TIOCSWINSZ,struct.pack("HHHH",39,160,0,0))
         env=dict(os.environ,TERM="xterm-256color",XDG_CONFIG_HOME=str(tmp/"fake-config"),NO_PROXY="127.0.0.1",no_proxy="127.0.0.1")
-        self.p=sp.Popen([BINS,link,"--fixture",base,"--output",str(out)],stdin=self.slave,stdout=self.slave,stderr=self.slave,env=env)
+        extra=sum((["--include",bv] for bv in (BVS[4],BVS[4],BVS[5],BVS[0])),[]) if CASE=="supplement" else []
+        self.p=sp.Popen([BINS,*([link] if link else []),*extra,"--fixture",base,"--output",str(out)],stdin=self.slave,stdout=self.slave,stderr=self.slave,env=env)
         self.buf=b""
     def pump(self):
         while select.select([self.master],[],[],0)[0]:
@@ -135,6 +146,7 @@ def examine(files,typ):
         d=probe(f);streams=d["streams"]
         assert abs(float(d["format"]["duration"])-2)<.2
         if typ=="audio":assert [x["codec_name"] for x in streams]==["mp3"]
+        elif typ=="silent":assert [x["codec_type"] for x in streams]==["video"]
         else:assert sorted(x["codec_type"] for x in streams)==["audio","video"]
 def main():
     with tempfile.TemporaryDirectory() as td:
@@ -147,17 +159,31 @@ def main():
         s.blobs={"a":(tmp/"a.m4a").read_bytes(),"v":(tmp/"v.mp4").read_bytes(),"v64":(tmp/"v64.mp4").read_bytes()};s.hanging=threading.Event();s.resume=threading.Event()
         threading.Thread(target=s.serve_forever,daemon=True).start()
         link="https://b23.tv/test" if CASE!="partial" else "https://space.bilibili.com/42/video"
+        if CASE=="mobile-share":link=None
         if CASE=="symlink":
             external=tmp/"outside";external.mkdir();(out/"Video").symlink_to(external,target_is_directory=True)
         t=Term(s.base,tmp,out,link)
         try:
+            if CASE=="mobile-share":
+                t.until(lambda:t.text("分享文本："),"paste prompt")
+                t.keys("【兰兰小苍Freesia的个人空间-哔哩哔哩】 https://bili2233.cn/eBNbZWZ\r".encode())
             t.until(lambda:t.text("按 Enter 确认"),"owner confirmation")
-            assert t.text("测试创作者") and t.text("UID 42")
+            assert t.text("测试创作者") and t.text(f"UID {UID}")
             t.keys(b"\r")
             t.until(lambda:t.text("就绪"),"scan complete")
             assert s.pages==[1,2] and s.short==(CASE!="partial")
             assert s.classified.count(11)==1 and s.classified.count(12)==1
             assert t.text("结果可能不全")
+            if CASE!="partial":assert t.text("无完整播放权") and t.text("已获播放权")
+            if CASE=="mobile-share":
+                assert t.text(f"已识别空间 https://space.bilibili.com/{UID}") and t.text("第二稿")
+                assert s.feeds==[""] and not s.media and not s.plays and not s.errors
+                t.finish();return
+            if CASE=="supplement":
+                assert t.text("动态独有投稿") and 61 not in s.classified and s.classified.count(51)==1
+                t.keys(b"?");t.until(lambda:t.text("来源：手动补充"),"explicit candidate provenance")
+                t.keys(b"?");t.keys(b"4");t.until(lambda:t.text("投稿者不匹配"),"foreign submission excluded")
+                t.finish();assert not s.plays and not s.media and not s.errors;return
             if CASE.startswith("dynamic"):
                 assert s.feeds==["","A+_=/9"] and s.classified.count(51)==1 and 61 not in s.classified
                 assert t.text("动态独有投稿")
@@ -179,13 +205,27 @@ def main():
             if CASE=="success":
                 t.keys(b"v");t.keys(b"b") # batch use second quality
                 t.keys(b"\x1b[B");t.keys(b"m") # override P2: Both -> Audio
-            if CASE=="video":
-                t.keys(b"m");t.keys(b"m");t.keys(b"b")
+            if CASE in ("video","audio"):
+                # Default remains combined; missing selected kinds are not silently substituted.
+                t.keys(b"m")
+                if CASE=="video":t.keys(b"m")
+                t.keys(b"b")
             t.keys(b"\r")
             if CASE=="video":
                 t.until(lambda:len(list((out/"Video").glob("*.mkv")))==3,"video only")
                 t.finish();assert not (out/"Audio").exists()
-                examine((out/"Video").glob("*.mkv"),"video");assert not s.errors;return
+                examine((out/"Video").glob("*.mkv"),"silent")
+                assert {k for c,k,n,g in s.media}=={"v"} and not s.errors;return
+            if CASE=="audio":
+                t.until(lambda:len(list((out/"Audio").glob("*.mp3")))==3,"audio only")
+                t.finish();assert not (out/"Video").exists()
+                examine((out/"Audio").glob("*.mp3"),"audio")
+                assert {k for c,k,n,g in s.media}=={"a"} and not s.errors;return
+            if CASE=="missing-required":
+                t.until(lambda:len(list((out/"Audio").glob("*.mp3")))==1 and len(list((out/"Video").glob("*.mkv")))==1,"only complete pair queued")
+                t.finish();assert {c for c,k,n,g in s.media}=={21}
+                examine((out/"Audio").glob("*.mp3"),"audio");examine((out/"Video").glob("*.mkv"),"video")
+                assert t.text("所选画质/编码不可用") and t.text("所选音质不可用") and not s.errors;return
             if CASE=="symlink":
                 t.until(lambda:s.plays[21]>=2 and t.text("拒绝使用符号链接"),"bad output target")
                 t.until(lambda:not list(out.glob(".bili-part-*")),"staging cleanup")

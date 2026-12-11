@@ -215,6 +215,7 @@ fn probe(path: &Path, expected: u64, kind: &str, codec: Option<&str>, stop: &Can
         match kind {
             "audio" => has("audio"),
             "video" => has("video"),
+            "video_only" => ss.len() == 1 && has("video") && !has("audio"),
             "mux" => has("audio") && has("video"),
             "mp3" => ss.len() == 1 && ss[0]["codec_name"] == "mp3" && has("audio"),
             _ => false,
@@ -236,8 +237,9 @@ fn probe(path: &Path, expected: u64, kind: &str, codec: Option<&str>, stop: &Can
             _ => bail!("无法核验所选编码 {c}，未落盘"),
         };
         ensure!(
-            ss.iter()
-                .any(|s| s["codec_type"] == kind && s["codec_name"] == expected),
+            ss.iter().any(|s| s["codec_type"]
+                == (if kind == "video_only" { "video" } else { kind })
+                && s["codec_name"] == expected),
             "媒体实际编码与所选轨道不符"
         );
     }
@@ -314,9 +316,11 @@ pub fn download(
         let t = api.tracks(p)?;
         let (video, audio) = choice.select(&t)?;
         let res: Result<()> = rt.block_on(async {
-            transfer
-                .fetch(&audio.url, &a, &mut |m| update(format!("音轨 {m}")))
-                .await?;
+            if let Some(t) = audio {
+                transfer
+                    .fetch(&t.url, &a, &mut |m| update(format!("音轨 {m}")))
+                    .await?;
+            }
             if let Some(t) = video {
                 transfer
                     .fetch(&t.url, &v, &mut |m| update(format!("视频轨 {m}")))
@@ -336,7 +340,15 @@ pub fn download(
         }
     }
     update("正在校验媒体".into());
-    probe(&a, p.seconds, "audio", Some(&choice.audio.codec), stop)?;
+    if choice.mode != Mode::Video {
+        probe(
+            &a,
+            p.seconds,
+            "audio",
+            choice.audio.as_ref().map(|q| q.codec.as_str()),
+            stop,
+        )?;
+    }
     if choice.mode != Mode::Audio {
         probe(
             &v,
@@ -375,7 +387,26 @@ pub fn download(
         probe(&mp, p.seconds, "mp3", None, stop)?;
         staged.push((&mp, dir(root, "Audio")?, "mp3"))
     }
-    if choice.mode != Mode::Audio {
+    if choice.mode == Mode::Video {
+        update("FFmpeg 仅封装视频（无音轨）".into());
+        run(
+            "ffmpeg",
+            args.into_iter()
+                .chain([v.as_os_str()])
+                .chain(["-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "copy"].map(OsStr::new))
+                .chain([av.as_os_str()]),
+            Stdio::null(),
+            stop,
+        )?;
+        probe(
+            &av,
+            p.seconds,
+            "video_only",
+            choice.video.as_ref().map(|q| q.codec.as_str()),
+            stop,
+        )?;
+        staged.push((&av, dir(root, "Video")?, "mkv"));
+    } else if choice.mode == Mode::Both {
         update("FFmpeg 无损合并音视频".into());
         run(
             "ffmpeg",
@@ -401,7 +432,11 @@ pub fn download(
         staged.push((&av, dir(root, "Video")?, "mkv"))
     }
     let mut outputs = vec![];
-    let name = filename(p);
+    let name = if choice.mode == Mode::Video {
+        format!("{}-无音轨", filename(p))
+    } else {
+        filename(p)
+    };
     for (f, d, e) in staged {
         match stop.check().and_then(|_| publish(f, &d, &name, e)) {
             Ok(p) => outputs.push(p),

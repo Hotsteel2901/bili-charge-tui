@@ -19,6 +19,44 @@ pub const UA: &str =
 pub const API: &str = "https://api.bilibili.com";
 pub const PASSPORT: &str = "https://passport.bilibili.com";
 pub const REF: &str = "https://www.bilibili.com/";
+/// Roster hints come from the player's signed metadata, not its index or a share caption.
+/// They never replace the independent checks at quality selection and transfer time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccessHint {
+    NeedsLogin,
+    Denied,
+    Preview,
+    GrantedPendingTracks,
+    Unconfirmed,
+}
+impl AccessHint {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NeedsLogin => "需登录",
+            Self::Denied => "无完整播放权",
+            Self::Preview => "仅能试看",
+            Self::GrantedPendingTracks => "已获播放权·待验轨",
+            Self::Unconfirmed => "权限未确认",
+        }
+    }
+    fn from_player(d: &V, logged: bool) -> Self {
+        if !logged {
+            return Self::NeedsLogin;
+        }
+        if let Some(p) = d.get("is_ugc_pay_preview") {
+            match flag(p) {
+                Some(true) => return Self::Preview,
+                None => return Self::Unconfirmed,
+                Some(false) => {}
+            }
+        }
+        match flag(&d["is_upower_play"]) {
+            Some(true) => Self::GrantedPendingTracks,
+            Some(false) => Self::Denied,
+            None => Self::Unconfirmed,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Api {
     client: Client,
@@ -215,7 +253,15 @@ impl Api {
     }
     pub fn short_target(&self, u: &Url) -> Result<Url> {
         let mut u = u.clone();
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..5 {
+            u.set_fragment(None);
+            crate::discovery::url_ok(&u)?;
+            ensure!(
+                crate::discovery::short(&u) && u.scheme() == "https",
+                "拒绝非官方短链跳转"
+            );
+            ensure!(seen.insert(u.as_str().to_owned()), "短链跳转循环");
             let mut x = u.clone();
             if let Some(b) = &self.fixture {
                 x = b.join(&format!("/short{}", u.path()))?
@@ -225,7 +271,14 @@ impl Api {
                 .get(x)
                 .send()
                 .map_err(|_| anyhow!("短链请求失败"))?;
-            ensure!(r.status().is_redirection(), "短链未返回跳转");
+            if matches!(r.status().as_u16(), 412 | 429) {
+                return Err(Risk(format!("短链 HTTP {}，停止请求", r.status().as_u16())).into());
+            }
+            ensure!(
+                matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308),
+                "短链未返回受支持的 HTTP 跳转（{}）",
+                r.status().as_u16()
+            );
             u = u.join(
                 r.headers()
                     .get("location")
@@ -277,8 +330,12 @@ impl Api {
         )?;
         Ok(data(&v)?.clone())
     }
-    pub fn exclusive(&self, p: &Part) -> Result<bool> {
-        flag(&self.player(p)?["is_upower_exclusive"]).context("服务端未明确返回充电标记")
+    pub fn classify(&self, p: &Part) -> Result<(bool, AccessHint)> {
+        let d = self.player(p)?;
+        Ok((
+            flag(&d["is_upower_exclusive"]).context("服务端未明确返回充电标记")?,
+            AccessHint::from_player(&d, self.logged),
+        ))
     }
     pub fn tracks(&self, p: &Part) -> Result<Tracks> {
         ensure!(self.logged, "未登录或登录已失效，不能确认完整播放权限");
@@ -375,7 +432,10 @@ impl Api {
             let mut seen = std::collections::HashSet::new();
             list.retain(|x| seen.insert((x.q.id, x.q.codec.clone())))
         }
-        ensure!(!t.audio.is_empty(), "没有可用 DASH 音轨");
+        ensure!(
+            !t.audio.is_empty() || !t.video.is_empty(),
+            "没有可用 DASH 音视频轨道"
+        );
         Ok(t)
     }
 }

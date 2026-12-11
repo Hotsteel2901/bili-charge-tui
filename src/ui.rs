@@ -154,8 +154,8 @@ impl App {
                 Ok((v, a)) => format!(
                     "{} | {} | {}",
                     c.mode.label(),
-                    v.map(fmt).unwrap_or_else(|| "不保存视频".into()),
-                    fmt(a)
+                    v.map(fmt).unwrap_or_else(|| "不下载视频轨".into()),
+                    a.map(fmt).unwrap_or_else(|| "不下载音轨".into())
                 ),
                 Err(e) => format!("{} · {e}", c.mode.label()),
             };
@@ -169,7 +169,7 @@ impl App {
             Some(s) if s.contains("未登录") => "需登录",
             Some(_) => "核验失败",
             None if self.tracks.contains_key(k) => "可下载",
-            _ => "待验权",
+            _ => self.r.access.get(k).map_or("待验权", |h| h.text()),
         }
     }
     fn roster(&self) -> Vec<String> {
@@ -305,7 +305,17 @@ impl App {
                 match self.tab {
                     Tab::List if self.scanning => "正在发现已确认的充电分 P…",
                     Tab::List if !self.b.filter.is_empty() => "当前筛选无匹配",
-                    Tab::List => "本次未发现可确认的充电投稿；不代表 UP 从未发布",
+                    Tab::List
+                        if self.r.ended
+                            && self.r.feed_ended
+                            && self.r.feed_unknown == 0
+                            && self.r.warnings.is_empty() =>
+                    {
+                        "本次未发现：两个可见索引已翻完，未确认充电投稿；不是完整充电目录"
+                    }
+                    Tab::List => {
+                        "本次未发现已确认条目；扫描未覆盖全部或有待核实项，不能断言没有充电投稿"
+                    }
                     Tab::Queue => "队列为空",
                     Tab::Issues => "没有具体异常；普通投稿索引仍不保证充电目录完整",
                     _ => "在投稿页用空格选择，然后 Enter",
@@ -503,7 +513,7 @@ impl App {
                 };
                 match k {
                     K::Char('m') => c.mode = c.mode.next(),
-                    K::Char('v') if !t.video.is_empty() => {
+                    K::Char('v') if c.mode != crate::Mode::Audio && !t.video.is_empty() => {
                         let i = t
                             .video
                             .iter()
@@ -511,13 +521,13 @@ impl App {
                             .map_or(0, |i| (i + 1) % t.video.len());
                         c.video = Some(t.video[i].q.clone())
                     }
-                    K::Char('o') if !t.audio.is_empty() => {
+                    K::Char('o') if c.mode != crate::Mode::Video && !t.audio.is_empty() => {
                         let i = t
                             .audio
                             .iter()
-                            .position(|x| x.q == c.audio)
+                            .position(|x| Some(&x.q) == c.audio.as_ref())
                             .map_or(0, |i| (i + 1) % t.audio.len());
-                        c.audio = t.audio[i].q.clone()
+                        c.audio = Some(t.audio[i].q.clone())
                     }
                     K::Char('b') => {
                         let c = c.clone();
