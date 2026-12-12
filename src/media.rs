@@ -1,14 +1,15 @@
+mod commit;
 use crate::{
     api::{matches_duration, Api, REF, UA},
     Cancel, Choice, Mode, Part,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use commit::{output_error, Destination, Staged};
 use reqwest::{header::REFERER, redirect::Policy};
 use serde_json::Value;
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    future::Future,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -41,13 +42,6 @@ impl std::fmt::Display for Expired {
     }
 }
 impl std::error::Error for Expired {}
-async fn guarded<T>(f: impl Future<Output = T>, stop: &Cancel) -> Result<T> {
-    tokio::pin!(f);
-    loop {
-        stop.check()?;
-        tokio::select! {x=&mut f=>return Ok(x),_=tokio::time::sleep(Duration::from_millis(70))=>{}}
-    }
-}
 struct Transfer<'a> {
     api: &'a Api,
     client: reqwest::Client,
@@ -73,17 +67,20 @@ impl Transfer<'_> {
         let mut last = None;
         let start = Instant::now();
         for _ in 0..4096 {
-            let mut r = guarded(
-                self.client
-                    .get(u.clone())
-                    .header(REFERER, REF)
-                    .header(reqwest::header::RANGE, format!("bytes={received}-"))
-                    .send(),
-                self.stop,
-            )
-            .await?
-            .map_err(|_| anyhow!("CDN 连接失败或超时"))?;
+            self.api.check_http(0)?;
+            let mut r = self
+                .stop
+                .guard(
+                    self.client
+                        .get(u.clone())
+                        .header(REFERER, REF)
+                        .header(reqwest::header::RANGE, format!("bytes={received}-"))
+                        .send(),
+                )
+                .await?
+                .map_err(|_| anyhow!("CDN 连接失败或超时"))?;
             let status = r.status();
+            self.api.check_http(status.as_u16())?;
             if [401, 403, 410].contains(&status.as_u16()) {
                 return Err(Expired.into());
             }
@@ -118,8 +115,15 @@ impl Transfer<'_> {
                 200 if received == 0 => (len, len),
                 _ => bail!("媒体 HTTP {}，未取得可核验的连续数据", status.as_u16()),
             };
+            if received == 0 {
+                if let Some(n) = total {
+                    commit::space(&f, n)?;
+                }
+            }
             known_total = total;
-            while let Some(buf) = guarded(r.chunk(), self.stop)
+            while let Some(buf) = self
+                .stop
+                .guard(r.chunk())
                 .await?
                 .map_err(|_| anyhow!("媒体传输中断"))?
             {
@@ -128,7 +132,8 @@ impl Transfer<'_> {
                     range_end.is_none_or(|e| received <= e),
                     "媒体响应超出声明范围"
                 );
-                f.write_all(&buf)?;
+                self.api.check_http(0)?;
+                f.write_all(&buf).map_err(output_error)?;
                 if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(180)) {
                     let speed = received as f64 / start.elapsed().as_secs_f64().max(0.001) / 1024.;
                     progress(format!(
@@ -150,7 +155,7 @@ impl Transfer<'_> {
                 "媒体分段传输中断"
             );
             if total.is_none_or(|t| t == received) {
-                f.sync_all()?;
+                f.sync_all().map_err(output_error)?;
                 return Ok(());
             }
         }
@@ -176,9 +181,21 @@ where
             let _ = child.wait();
             return Err(e);
         }
-        if let Some(s) = child.try_wait()? {
-            ensure!(s.success(), "{exe} 处理失败（退出码 {:?}）", s.code());
-            return Ok(());
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                ensure!(
+                    s.success(),
+                    "{exe} 处理失败（退出码 {:?}），请检查媒体、编码支持及磁盘空间",
+                    s.code()
+                );
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
         }
         thread::sleep(Duration::from_millis(35))
     }
@@ -194,7 +211,7 @@ fn probe(path: &Path, expected: u64, kind: &str, codec: Option<&str>, stop: &Can
         "-format_whitelist",
         FORMATS,
         "-show_entries",
-        "stream=codec_type,codec_name:format=duration",
+        "stream=codec_type,codec_name,duration:format=duration",
         "-of",
         "json",
     ]
@@ -213,10 +230,10 @@ fn probe(path: &Path, expected: u64, kind: &str, codec: Option<&str>, stop: &Can
     let has = |k: &str| ss.iter().any(|s| s["codec_type"] == k);
     ensure!(
         match kind {
-            "audio" => has("audio"),
-            "video" => has("video"),
+            "audio" => ss.len() == 1 && has("audio"),
+            "video" => ss.len() == 1 && has("video"),
             "video_only" => ss.len() == 1 && has("video") && !has("audio"),
-            "mux" => has("audio") && has("video"),
+            "mux" => ss.len() == 2 && has("audio") && has("video"),
             "mp3" => ss.len() == 1 && ss[0]["codec_name"] == "mp3" && has("audio"),
             _ => false,
         },
@@ -243,41 +260,21 @@ fn probe(path: &Path, expected: u64, kind: &str, codec: Option<&str>, stop: &Can
             "媒体实际编码与所选轨道不符"
         );
     }
+    for stream in ss {
+        if let Some(s) = stream["duration"].as_str().filter(|s| *s != "N/A") {
+            ensure!(
+                s.parse()
+                    .is_ok_and(|duration| matches_duration(duration, expected)),
+                "落盘前校验失败：单轨时长不符"
+            );
+        }
+    }
     let s = d["format"]["duration"]
         .as_str()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.);
     ensure!(matches_duration(s, expected), "落盘前校验失败：时长不符");
     Ok(())
-}
-fn dir(root: &Path, name: &str) -> Result<PathBuf> {
-    let d = root.join(name);
-    match fs::create_dir(&d) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
-    }
-    ensure!(
-        fs::symlink_metadata(&d)?.is_dir(),
-        "拒绝使用符号链接或非目录输出位置"
-    );
-    Ok(d)
-}
-fn publish(src: &Path, dir: &Path, name: &str, ext: &str) -> Result<PathBuf> {
-    for i in 0..10000 {
-        let f = if i == 0 {
-            format!("{name}.{ext}")
-        } else {
-            format!("{name} ({i}).{ext}")
-        };
-        let dest = dir.join(f);
-        match fs::hard_link(src, &dest) {
-            Ok(()) => return Ok(dest),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => bail!("无法无覆盖地提交产物，请选择支持硬链接的本地文件系统"),
-        }
-    }
-    bail!("同名文件过多")
 }
 pub fn download(
     api: &Api,
@@ -289,25 +286,44 @@ pub fn download(
 ) -> Result<Vec<PathBuf>> {
     ensure!(crate::api::bv(&p.bv), "非法稿件编号");
     stop.check()?;
-    fs::create_dir_all(root)?;
-    let tmp = tempfile::Builder::new()
-        .prefix(".bili-part-")
-        .tempdir_in(root)?;
+    ensure!(!root.as_os_str().is_empty(), "输出目录不可为空");
+    fs::create_dir_all(root).map_err(output_error)?;
+    ensure!(
+        fs::symlink_metadata(root)?.is_dir(),
+        "拒绝使用符号链接或非目录输出位置"
+    );
+    let mut staging = tempfile::Builder::new();
+    staging.prefix(".bili-part-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staging.permissions(fs::Permissions::from_mode(0o700));
+    }
+    // Absolute paths keep output directory names beginning with "-" or ":"
+    // from being interpreted as FFmpeg options or protocols.
+    let tmp = staging
+        .tempdir_in(fs::canonicalize(root)?)
+        .map_err(output_error)?;
     let a = tmp.path().join("audio.bin");
     let v = tmp.path().join("video.bin");
-    let api = api.clone().nav()?;
+    let api = api.with_cancel(stop).nav()?;
     stop.check()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let mut builder = reqwest::Client::builder()
+        .user_agent(UA)
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(35));
+    if api.is_fixture() {
+        builder = builder.no_proxy();
+    }
     let transfer = Transfer {
         api: &api,
-        client: reqwest::Client::builder()
-            .user_agent(UA)
-            .redirect(Policy::none())
-            .connect_timeout(Duration::from_secs(12))
-            .read_timeout(Duration::from_secs(35))
-            .build()?,
+        client: builder
+            .build()
+            .map_err(|_| anyhow!("无法初始化媒体请求，请检查网络配置"))?,
         stop,
     };
     for attempt in 0..=1 {
@@ -360,7 +376,7 @@ pub fn download(
     }
     let av = tmp.path().join("film.mkv");
     let mp = tmp.path().join("sound.mp3");
-    let mut staged = vec![];
+    let mut staged: Vec<Staged<'_>> = vec![];
     let args = [
         "-nostdin",
         "-loglevel",
@@ -380,12 +396,13 @@ pub fn download(
             args.into_iter()
                 .chain([a.as_os_str()])
                 .chain(["-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-q:a", "2"].map(OsStr::new))
+                .chain(["-map_metadata", "-1", "-map_chapters", "-1"].map(OsStr::new))
                 .chain([mp.as_os_str()]),
             Stdio::null(),
             stop,
         )?;
         probe(&mp, p.seconds, "mp3", None, stop)?;
-        staged.push((&mp, dir(root, "Audio")?, "mp3"))
+        staged.push((&mp, Destination::open(root, "Audio")?, "mp3"))
     }
     if choice.mode == Mode::Video {
         update("FFmpeg 仅封装视频（无音轨）".into());
@@ -394,6 +411,7 @@ pub fn download(
             args.into_iter()
                 .chain([v.as_os_str()])
                 .chain(["-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "copy"].map(OsStr::new))
+                .chain(["-map_metadata", "-1", "-map_chapters", "-1"].map(OsStr::new))
                 .chain([av.as_os_str()]),
             Stdio::null(),
             stop,
@@ -405,7 +423,7 @@ pub fn download(
             choice.video.as_ref().map(|q| q.codec.as_str()),
             stop,
         )?;
-        staged.push((&av, dir(root, "Video")?, "mkv"));
+        staged.push((&av, Destination::open(root, "Video")?, "mkv"));
     } else if choice.mode == Mode::Both {
         update("FFmpeg 无损合并音视频".into());
         run(
@@ -424,29 +442,55 @@ pub fn download(
                 )
                 .chain([a.as_os_str()])
                 .chain(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"].map(OsStr::new))
+                .chain(["-map_metadata", "-1", "-map_chapters", "-1"].map(OsStr::new))
                 .chain([av.as_os_str()]),
             Stdio::null(),
             stop,
         )?;
         probe(&av, p.seconds, "mux", None, stop)?;
-        staged.push((&av, dir(root, "Video")?, "mkv"))
+        staged.push((&av, Destination::open(root, "Video")?, "mkv"))
     }
-    let mut outputs = vec![];
     let name = if choice.mode == Mode::Video {
         format!("{}-无音轨", filename(p))
     } else {
         filename(p)
     };
-    for (f, d, e) in staged {
-        match stop.check().and_then(|_| publish(f, &d, &name, e)) {
-            Ok(p) => outputs.push(p),
-            Err(e) => {
-                for p in outputs {
-                    let _ = fs::remove_file(p);
-                }
-                return Err(e);
-            }
-        }
+    update("正在安全写入成品".into());
+    commit::publish(&staged, &name, stop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancelling_an_active_ffmpeg_process_reaps_it_promptly() {
+        let stop = Cancel::default();
+        let token = stop.clone();
+        let cancel = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(180));
+            token.stop();
+        });
+        let start = Instant::now();
+        let result = run(
+            "ffmpeg",
+            [
+                "-nostdin",
+                "-v",
+                "error",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=20",
+                "-f",
+                "null",
+                "-",
+            ],
+            Stdio::null(),
+            &stop,
+        );
+        cancel.join().unwrap();
+        assert!(result.unwrap_err().to_string().contains("取消"));
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
-    Ok(outputs)
 }

@@ -44,12 +44,16 @@ fn share_target(text: &str) -> Result<String> {
         !text.is_empty() && text.len() <= 16_384,
         "分享内容为空或过长"
     );
-    if bv(text) {
+    if bv(text)
+        || text
+            .strip_prefix("av")
+            .is_some_and(|v| uid(Some(v)).is_ok())
+    {
         return Ok(text.into());
     }
     let mut found = Vec::new();
-    for word in
-        text.split(|c: char| c.is_whitespace() || "【】《》〈〉（）「」『』“”<>".contains(c))
+    for word in text
+        .split(|c: char| c.is_whitespace() || "【】《》〈〉（）「」『』“”<>，。；：".contains(c))
     {
         let token = word
             .trim_matches(|c: char| "。，；！？,;!()[]".contains(c))
@@ -97,6 +101,13 @@ pub fn parse(s: &str, api: &Api) -> Result<Input> {
     if bv(&raw) {
         return Ok(Input::Bv(raw));
     }
+    if let Some(s) = raw.strip_prefix("av") {
+        return Ok(Input::Av(uid(Some(s)).context("无效 av 号")?));
+    }
+    ensure!(
+        raw.matches("://").count() == 1,
+        "多个或嵌套链接，请只保留一个目标"
+    );
     let mut u = Url::parse(&raw).context("请输入完整的 B 站空间或视频链接")?;
     url_ok(&u)?;
     if u.scheme() == "http" {
@@ -144,7 +155,7 @@ pub fn view(api: &Api, id: &Input) -> Result<Video> {
         .as_str()
         .filter(|x| bv(x))
         .context("详情缺少 BV")?;
-    let aid = num(&d["aid"]).context("缺少 aid")?;
+    let aid = num(&d["aid"]).filter(|x| *x > 0).context("缺少 aid")?;
     ensure!(
         match id {
             Input::Bv(x) => x == b,
@@ -154,14 +165,22 @@ pub fn view(api: &Api, id: &Input) -> Result<Video> {
         "详情稿件编号不匹配"
     );
     let owner = Owner {
-        uid: num(&d["owner"]["mid"]).context("缺少 UID")?,
+        uid: num(&d["owner"]["mid"])
+            .filter(|x| *x > 0)
+            .context("缺少 UID")?,
         name: clean(d["owner"]["name"].as_str().context("缺少昵称")?),
     };
+    ensure!(!owner.name.trim().is_empty(), "未取得有效昵称");
     let pages = d["pages"].as_array().context("详情缺少分 P")?;
+    ensure!(pages.len() <= 10_000, "分 P 数量异常");
+    let base = clean(d["title"].as_str().context("缺少标题")?);
+    ensure!(base.len() <= 8192, "标题过长");
     let mut parts = vec![];
     for pp in pages {
-        let n = num(&pp["page"]).context("缺少分 P 序号")?;
-        let title = clean(d["title"].as_str().context("缺少标题")?);
+        let n = num(&pp["page"])
+            .filter(|x| *x > 0)
+            .context("缺少分 P 序号")?;
+        let title = base.clone();
         let title = if pages.len() > 1 {
             format!(
                 "{title} · P{n} {}",
@@ -173,7 +192,7 @@ pub fn view(api: &Api, id: &Input) -> Result<Video> {
         parts.push(Part {
             bv: b.to_string(),
             aid,
-            cid: num(&pp["cid"]).context("缺少 CID")?,
+            cid: num(&pp["cid"]).filter(|x| *x > 0).context("缺少 CID")?,
             n,
             title,
             seconds: num(&pp["duration"]).unwrap_or(0),
@@ -203,6 +222,7 @@ fn list(api: &Api, uid: u64, pn: u64) -> Result<V> {
     ensure!(d["list"]["vlist"].is_array(), "响应缺少投稿列表");
     Ok(d.clone())
 }
+#[derive(Clone)]
 pub struct Source {
     pub owner: Owner,
     seed: Option<Video>,
@@ -210,6 +230,12 @@ pub struct Source {
     extra: Vec<String>,
 }
 impl Source {
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            first: None,
+            ..self.clone()
+        }
+    }
     /// User-supplied candidates only; they are not a third automatic catalogue.
     pub fn include_videos(&mut self, links: Vec<String>) -> Result<()> {
         ensure!(
@@ -252,6 +278,7 @@ pub fn identify(api: &Api, input: Input) -> Result<Source> {
                 )
             }
         };
+        ensure!(!name.trim().is_empty(), "未取得有效昵称");
         return Ok(Source {
             owner: Owner { uid, name },
             seed: None,
@@ -328,6 +355,7 @@ pub(crate) fn expand(
     hint: bool,
     rep: &mut Report,
     stop: &Cancel,
+    update: &mut impl FnMut(&Report),
 ) -> Result<()> {
     let mut ids = HashSet::new();
     for p in v.parts {
@@ -338,7 +366,8 @@ pub(crate) fn expand(
         match api.classify(&p) {
             Ok((true, access)) => {
                 rep.access.insert(p.key(), access);
-                rep.parts.push(p)
+                rep.parts.push(p);
+                update(rep);
             }
             Ok((false, _)) if !hint => {}
             Ok((false, _)) => rep
@@ -398,6 +427,8 @@ pub fn discover_limited(
             && limits.detail_checks_per_source > 0,
         "无效的扫描上限"
     );
+    let scoped = api.with_cancel(stop);
+    let api = &scoped;
     let mut rep = Report::default();
     let uid = src.owner.uid;
     let mut processed = HashSet::new();
@@ -405,7 +436,7 @@ pub fn discover_limited(
     if let Some(v) = src.seed.take() {
         rep.note_source(&v.bv, "输入视频");
         processed.insert(v.bv.clone());
-        if let Err(e) = expand(api, v, false, &mut rep, stop) {
+        if let Err(e) = expand(api, v, false, &mut rep, stop, &mut update) {
             rep.warnings.push(e.to_string());
             return Ok(rep);
         }
@@ -429,7 +460,7 @@ pub fn discover_limited(
             ensure!(v.owner.uid == uid, "投稿者不匹配，已排除");
             rep.note_source(&v.bv, "手动补充");
             if processed.insert(v.bv.clone()) {
-                expand(api, v, false, &mut rep, stop)?;
+                expand(api, v, false, &mut rep, stop, &mut update)?;
             }
             Ok(())
         })();
@@ -468,6 +499,10 @@ pub fn discover_limited(
             }
         };
         let vl = d["list"]["vlist"].as_array().context("缺少 vlist")?;
+        if d["page"].get("pn").is_some_and(|n| num(n) != Some(pn)) {
+            rep.warnings.push(format!("投稿页码不符，期望第 {pn} 页"));
+            break;
+        }
         rep.pages = pn;
         let c = num(&d["page"]["count"]);
         if let (Some(a), Some(b)) = (count, c) {
@@ -475,6 +510,10 @@ pub fn discover_limited(
                 consistent = false;
                 rep.warnings.push("翻页期间普通投稿总数发生变化".into())
             }
+        }
+        if c.is_none() {
+            consistent = false;
+            rep.warnings.push(format!("第 {pn} 页缺少可信投稿计数"));
         }
         count = c;
         let before = listed.len();
@@ -489,6 +528,7 @@ pub fn discover_limited(
             } else if let Some(a) = num(&item["aid"]) {
                 Input::Av(a)
             } else {
+                consistent = false;
                 rep.warnings.push("索引有未标识的稿件".into());
                 continue;
             };
@@ -513,12 +553,16 @@ pub fn discover_limited(
             match view(api, &id) {
                 Ok(v) if v.owner.uid == uid && processed.insert(v.bv.clone()) => {
                     rep.note_source(&v.bv, "空间投稿");
-                    if let Err(e) = expand(api, v, hint, &mut rep, stop) {
+                    if let Err(e) = expand(api, v, hint, &mut rep, stop, &mut update) {
                         rep.warnings.push(e.to_string());
                         return Ok(rep);
                     }
                 }
-                Ok(_) => {}
+                Ok(v) if v.owner.uid == uid => rep.note_source(&v.bv, "空间投稿"),
+                Ok(_) => {
+                    consistent = false;
+                    rep.warnings.push(format!("{key} 投稿者不匹配，已排除"));
+                }
                 Err(e) if e.is::<crate::api::Risk>() => {
                     rep.warnings.push(format!("{key}：{e}"));
                     return Ok(rep);
@@ -562,7 +606,7 @@ pub fn discover_limited(
             rep.warnings.push("达到分页保护上限".into())
         }
     }
-    if api.logged {
+    if api.logged && stop.check().is_ok() {
         if let Err(e) = crate::space_feed::enrich(
             api,
             uid,

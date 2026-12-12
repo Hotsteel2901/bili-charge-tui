@@ -153,3 +153,78 @@ fn short_chain_checks_every_location_stops_loops_and_never_sends_cookie() {
     .to_string()
     .contains("过多"));
 }
+
+#[test]
+fn accepts_plain_av_and_full_width_punctuation_not_nested_or_ambiguous_urls() {
+    let a = Api::new(None, Some(Url::parse("http://127.0.0.1:9/").unwrap())).unwrap();
+    assert_eq!(parse("av42", &a).unwrap(), Input::Av(42));
+    assert_eq!(
+        parse(
+            "复制链接：https://m.bilibili.com/video/av42，打开 App 查看。",
+            &a
+        )
+        .unwrap(),
+        Input::Av(42)
+    );
+    for bad in [
+        "av0",
+        "av+42",
+        "av-1",
+        "av11 av12",
+        "https://space.bilibili.com/42，https://space.bilibili.com/43",
+        "https://space.bilibili.com/42?next=https://foreign.example/",
+    ] {
+        assert!(parse(bad, &a).is_err(), "{bad}");
+    }
+    assert!(parse(&"测".repeat(6000), &a).is_err());
+}
+#[test]
+fn duration_checks_are_relative_for_short_clips_and_absolute_for_long_parts() {
+    use bili_charge_tui::api::matches_duration;
+    assert!(!matches_duration(0.2, 1));
+    assert!(!matches_duration(0.99, 2));
+    assert!(matches_duration(2.038, 2));
+    assert!(matches_duration(1115.328, 1116));
+    assert!(!matches_duration(1100.0, 1116));
+    assert!(!matches_duration(f64::NAN, 2));
+}
+
+#[cfg(unix)]
+#[test]
+fn private_session_rejects_symlinks_shared_modes_and_extra_links_without_logging_values() {
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+        process::Command,
+    };
+    let t = tempfile::tempdir().unwrap();
+    let config = t.path().join("bili-charge-tui");
+    fs::create_dir(&config).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+    let target = t.path().join("fake");
+    fs::write(&target, b"SESSDATA=not_a_real_session_303").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let session = config.join("session");
+    let run = || {
+        // Invalid target guarantees that no network request is made even on failure.
+        let result = Command::new(env!("CARGO_BIN_EXE_bili-charge-tui"))
+            .env("XDG_CONFIG_HOME", t.path())
+            .arg("not_a_link")
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            err.contains("会话") && !err.contains("not_a_real_session_303"),
+            "{err}"
+        );
+    };
+    symlink(&target, &session).unwrap();
+    run();
+    fs::remove_file(&session).unwrap();
+    fs::hard_link(&target, &session).unwrap();
+    run();
+    fs::remove_file(&target).unwrap();
+    fs::set_permissions(&session, fs::Permissions::from_mode(0o644)).unwrap();
+    run();
+}

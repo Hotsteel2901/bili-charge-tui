@@ -100,9 +100,11 @@ pub(crate) fn enrich(
                 Ok(v) if v.owner.uid == uid => {
                     processed.insert(b.clone());
                     rep.note_source(&b, "空间动态");
-                    expand(api, v, false, rep, stop)?;
+                    expand(api, v, false, rep, stop, update)?;
                 }
-                Ok(_) => {}
+                Ok(_) => rep
+                    .warnings
+                    .push(format!("动态候选 {b} 投稿者不匹配，已排除")),
                 Err(e) if e.is::<crate::api::Risk>() => return Err(e),
                 Err(e) => rep
                     .warnings

@@ -84,3 +84,83 @@ fn combined_mode_neither_downgrades_nor_fetches_incomplete_rows() {
 fn user_seed_can_add_a_verified_missing_entry_but_not_a_foreign_creator() {
     run("supplement")
 }
+
+#[test]
+fn bracketed_multiline_paste_requires_enter_and_ctrl_c_restores_tty() {
+    run("paste")
+}
+
+#[test]
+fn selection_survives_chinese_filter_then_mixed_modes() {
+    run("filter")
+}
+
+#[test]
+fn same_quality_codec_and_audio_selection_match_exported_streams() {
+    run("codec")
+}
+
+#[test]
+fn cancel_hung_page_then_rescan_keeps_the_selected_id() {
+    run("scan-cancel")
+}
+
+#[test]
+fn cancel_hung_quality_request_and_retry() {
+    run("probe-cancel")
+}
+
+#[test]
+fn cancel_hung_account_refresh_then_retry() {
+    run("nav-cancel")
+}
+
+#[test]
+fn sigterm_cancels_inflight_download_and_restores_terminal() {
+    run("terminate")
+}
+
+#[test]
+fn http_429_stops_scanning_and_future_requests() {
+    run("risk-429")
+}
+
+#[test]
+fn wrong_page_number_is_never_an_end_marker() {
+    run("wrong-page")
+}
+
+#[test]
+fn http_412_stops_entire_probe_batch() {
+    run("probe-risk")
+}
+
+#[test]
+fn cdn_412_stops_queue_and_retry() {
+    run("media-risk")
+}
+
+#[test]
+fn second_expired_link_does_not_trigger_infinite_refresh() {
+    run("expired")
+}
+
+#[test]
+fn preview_or_uncertain_flags_with_matching_duration_are_not_enough() {
+    run("deny-preview")
+}
+
+#[test]
+fn insufficient_space_aborts_transfer_without_publication() {
+    run("disk")
+}
+
+#[test]
+fn unwritable_output_never_fetches_media() {
+    run("permission")
+}
+
+#[test]
+fn signed_media_address_stays_out_of_terminal() {
+    run("redact")
+}

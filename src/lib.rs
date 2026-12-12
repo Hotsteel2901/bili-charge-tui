@@ -13,6 +13,18 @@ use std::sync::{
 #[derive(Clone, Default)]
 pub struct Cancel(Arc<AtomicBool>);
 impl Cancel {
+    // Dropping an in-flight reqwest future interrupts both headers and body reads.
+    // Sampling the same token keeps old blocking callers and FFmpeg cancellation compatible.
+    pub(crate) async fn guard<T>(&self, f: impl std::future::Future<Output = T>) -> Result<T> {
+        tokio::pin!(f);
+        loop {
+            self.check()?;
+            tokio::select! {
+                value = &mut f => {self.check()?; return Ok(value)},
+                _ = tokio::time::sleep(std::time::Duration::from_millis(35)) => {}
+            }
+        }
+    }
     pub fn stop(&self) {
         self.0.store(true, Ordering::Release)
     }

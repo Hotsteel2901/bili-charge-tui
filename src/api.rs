@@ -1,6 +1,6 @@
 //! Trust boundary: only signed metadata calls receive the session header. Media and short
 //! links use separate no-redirect clients. No URL containing a signature is logged.
-use crate::{clean, Part, Quality, Track, Tracks};
+use crate::{clean, Cancel, Part, Quality, Track, Tracks};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::{
     blocking::Client,
@@ -11,6 +11,10 @@ use serde_json::Value as V;
 use std::{
     collections::BTreeMap,
     io::Read,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
@@ -43,7 +47,10 @@ impl AccessHint {
         if !logged {
             return Self::NeedsLogin;
         }
-        if let Some(p) = d.get("is_ugc_pay_preview") {
+        for p in [d.get("is_ugc_pay_preview"), d.get("is_preview")]
+            .into_iter()
+            .flatten()
+        {
             match flag(p) {
                 Some(true) => return Self::Preview,
                 None => return Self::Unconfirmed,
@@ -59,19 +66,23 @@ impl AccessHint {
 }
 #[derive(Clone)]
 pub struct Api {
-    client: Client,
+    client: reqwest::Client,
+    runtime: Arc<tokio::runtime::Runtime>,
+    cancel: Cancel,
+    blocked: Arc<AtomicBool>,
     fixture: Option<Url>,
-    cookie: Option<String>,
+    cookie: Option<reqwest::header::HeaderValue>,
     key: String,
     pub logged: bool,
 }
 pub fn http() -> Result<Client> {
-    Ok(Client::builder()
+    Client::builder()
         .user_agent(UA)
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(15))
-        .build()?)
+        .build()
+        .map_err(|_| anyhow!("无法初始化登录请求，请检查系统证书与网络设置"))
 }
 #[derive(Debug)]
 pub struct Risk(String);
@@ -101,7 +112,7 @@ pub fn json(r: reqwest::blocking::Response) -> Result<V> {
         .read_to_end(&mut bytes)
         .map_err(|_| anyhow!("响应读取失败"))?;
     ensure!(bytes.len() <= 4 * 1024 * 1024, "响应过大");
-    serde_json::from_slice(&bytes).context("站点未返回有效 JSON")
+    serde_json::from_slice(&bytes).map_err(|_| anyhow!("站点未返回有效 JSON"))
 }
 pub fn data(v: &V) -> Result<&V> {
     match v["code"].as_i64() {
@@ -207,13 +218,67 @@ impl Api {
                 "模拟模式只允许无凭据的本机 HTTP 根地址"
             )
         }
+        let mut builder = reqwest::Client::builder()
+            .user_agent(UA)
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(15));
+        if fixture.is_some() {
+            // Loopback tests must never inherit HTTP(S)_PROXY.
+            builder = builder.no_proxy();
+        }
+        let cookie = cookie
+            .map(|value| {
+                let mut h = reqwest::header::HeaderValue::from_str(&value)
+                    .map_err(|_| anyhow!("无效会话字段"))?;
+                h.set_sensitive(true);
+                Ok::<_, anyhow::Error>(h)
+            })
+            .transpose()?;
         Ok(Self {
-            client: http()?,
+            client: builder
+                .build()
+                .map_err(|_| anyhow!("无法初始化元数据请求，请检查网络配置"))?,
+            runtime: Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+            ),
+            cancel: Cancel::default(),
+            blocked: Arc::default(),
             fixture,
             cookie,
             key: String::new(),
             logged: false,
         })
+    }
+    pub(crate) fn with_cancel(&self, stop: &Cancel) -> Self {
+        Self {
+            cancel: stop.clone(),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn blocked(&self) -> bool {
+        self.blocked.load(Ordering::Acquire)
+    }
+    pub(crate) fn check_http(&self, code: u16) -> Result<()> {
+        if matches!(code, 412 | 429) {
+            self.blocked.store(true, Ordering::Release);
+            return Err(Risk(format!("站点 HTTP {code}，已停止本次会话的后续请求")).into());
+        }
+        if self.blocked() {
+            return Err(Risk("站点要求暂停，本次会话不再请求".into()).into());
+        }
+        self.cancel.check()
+    }
+    fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        self.check_http(0)?;
+        let response = self
+            .runtime
+            .block_on(async { self.cancel.guard(request.send()).await })?
+            .map_err(|_| anyhow!("元数据请求失败（连接或超时）"))?;
+        self.check_http(response.status().as_u16())?;
+        Ok(response)
     }
     pub fn nav(mut self) -> Result<Self> {
         let v = self.get("/x/web-interface/nav", None)?;
@@ -223,7 +288,9 @@ impl Api {
         );
         let d = &v["data"];
         self.key = mix(d)?;
-        self.logged = d["isLogin"] == true && (self.fixture.is_some() || self.cookie.is_some());
+        self.logged = v["code"] == 0
+            && d["isLogin"] == true
+            && (self.fixture.is_some() || self.cookie.is_some());
         Ok(self)
     }
     pub fn is_fixture(&self) -> bool {
@@ -231,7 +298,7 @@ impl Api {
     }
     pub fn get(&self, path: &str, q: Option<BTreeMap<String, String>>) -> Result<V> {
         ensure!(
-            path.starts_with("/x/") && !path.contains('?'),
+            path.starts_with("/x/") && !path.contains(['?', '#', '\\']) && !path.contains(".."),
             "内部路径错误"
         );
         let mut u = Url::parse(API)?.join(path)?;
@@ -246,10 +313,30 @@ impl Api {
         if let Some(c) = &self.cookie {
             r = r.header(COOKIE, c)
         }
-        json(
-            r.send()
-                .map_err(|_| anyhow!("元数据请求失败（连接或超时）"))?,
-        )
+        let mut response = self.send(r)?;
+        ensure!(
+            response.status().is_success(),
+            "站点 HTTP {}",
+            response.status().as_u16()
+        );
+        const LIMIT: usize = 4 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        self.runtime.block_on(async {
+            while let Some(chunk) = self
+                .cancel
+                .guard(response.chunk())
+                .await?
+                .map_err(|_| anyhow!("响应读取失败"))?
+            {
+                ensure!(chunk.len() <= LIMIT - bytes.len(), "响应过大");
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        let v: V = serde_json::from_slice(&bytes).map_err(|_| anyhow!("站点未返回有效 JSON"))?;
+        check_risk(&v)?;
+        check_risk(&v["data"])?;
+        Ok(v)
     }
     pub fn short_target(&self, u: &Url) -> Result<Url> {
         let mut u = u.clone();
@@ -266,14 +353,7 @@ impl Api {
             if let Some(b) = &self.fixture {
                 x = b.join(&format!("/short{}", u.path()))?
             }
-            let r = self
-                .client
-                .get(x)
-                .send()
-                .map_err(|_| anyhow!("短链请求失败"))?;
-            if matches!(r.status().as_u16(), 412 | 429) {
-                return Err(Risk(format!("短链 HTTP {}，停止请求", r.status().as_u16())).into());
-            }
+            let r = self.send(self.client.get(x)).context("短链请求失败")?;
             ensure!(
                 matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308),
                 "短链未返回受支持的 HTTP 跳转（{}）",
@@ -328,7 +408,9 @@ impl Api {
                 ("cid", p.cid.to_string()),
             ])),
         )?;
-        Ok(data(&v)?.clone())
+        let d = data(&v)?;
+        verify_identity(d, p)?;
+        Ok(d.clone())
     }
     pub fn classify(&self, p: &Part) -> Result<(bool, AccessHint)> {
         let d = self.player(p)?;
@@ -349,9 +431,8 @@ impl Api {
             Some(false) => bail!("可见但账号无权完整播放"),
             None => bail!("平台未明确确认充电播放权限"),
         }
-        if let Some(pre) = player.get("is_ugc_pay_preview") {
-            ensure!(flag(pre) == Some(false), "当前账号仅能付费试看或状态未知")
-        }
+        reject_preview(&player)?;
+        self.cancel.check()?;
         let v = self.get(
             "/x/player/wbi/playurl",
             Some(params(&[
@@ -366,10 +447,10 @@ impl Api {
             ])),
         )?;
         let d = data(&v)?;
-        if let Some(pr) = d.get("is_preview") {
-            ensure!(flag(pr) == Some(false), "仅有试看或权限标记异常，拒绝下载")
-        }
+        verify_identity(d, p)?;
+        reject_preview(d)?;
         let dash = &d["dash"];
+        reject_preview(dash)?;
         let mut durations = Vec::new();
         if let Some(n) = d.get("timelength") {
             durations.push(n.as_f64().context("播放时长无效")? / 1000.)
@@ -395,7 +476,12 @@ impl Api {
             };
             for n in items {
                 let Some(id) = num(&n["id"]) else { continue };
-                let Some(codec) = n["codecs"].as_str() else {
+                let Some(codec) = n["codecs"].as_str().filter(|c| {
+                    !c.is_empty()
+                        && c.len() <= 96
+                        && c.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+                }) else {
                     continue;
                 };
                 let Some(s) = n["baseUrl"].as_str().or_else(|| n["base_url"].as_str()) else {
@@ -423,7 +509,7 @@ impl Api {
                     },
                     url: s.into(),
                     rate,
-                    desc,
+                    desc: clean(&desc),
                 });
             }
         }
@@ -439,6 +525,25 @@ impl Api {
         Ok(t)
     }
 }
+fn verify_identity(d: &V, p: &Part) -> Result<()> {
+    ensure!(
+        d.get("cid").is_none_or(|v| num(v) == Some(p.cid))
+            && d.get("aid").is_none_or(|v| num(v) == Some(p.aid))
+            && d.get("bvid")
+                .is_none_or(|v| v.as_str() == Some(p.bv.as_str())),
+        "播放器返回的稿件或分 P 编号不匹配"
+    );
+    Ok(())
+}
+fn reject_preview(d: &V) -> Result<()> {
+    for key in ["is_preview", "is_ugc_pay_preview"] {
+        if let Some(p) = d.get(key) {
+            ensure!(flag(p) == Some(false), "仅有试看或权限标记异常，拒绝下载")
+        }
+    }
+    Ok(())
+}
 pub fn matches_duration(s: f64, expected: u64) -> bool {
-    expected > 0 && s > 0. && s.is_finite() && (s - expected as f64).abs() <= 1.05
+    let tolerance = (expected as f64 * 0.1 + 0.06).min(1.05);
+    expected > 0 && s > 0. && s.is_finite() && (s - expected as f64).abs() <= tolerance
 }

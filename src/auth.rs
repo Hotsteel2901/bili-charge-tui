@@ -15,13 +15,14 @@ use url::Url;
 fn path() -> Result<PathBuf> {
     let home = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| env::var_os("HOME").map(|s| PathBuf::from(s).join(".config")))
         .context("找不到用户配置目录")?;
     Ok(home.join("bili-charge-tui/session"))
 }
 #[cfg(unix)]
 fn private_dir() -> Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let p = path()?;
     let d = p.parent().unwrap();
     fs::create_dir_all(d.parent().unwrap())?;
@@ -30,7 +31,9 @@ fn private_dir() -> Result<PathBuf> {
     }
     let m = fs::symlink_metadata(d)?;
     ensure!(
-        m.is_dir() && m.permissions().mode() & 0o077 == 0,
+        m.is_dir()
+            && m.uid() == rustix::process::geteuid().as_raw()
+            && m.permissions().mode() & 0o077 == 0,
         "配置目录必须是私有实体目录（0700）"
     );
     Ok(p)
@@ -58,18 +61,37 @@ fn parse_cookie(raw: &str) -> Result<String> {
 }
 #[cfg(unix)]
 pub fn load() -> Result<Option<String>> {
-    use std::os::unix::fs::PermissionsExt;
+    use rustix::fs::{open, Mode, OFlags};
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
     let p = path()?;
-    if !p.exists() {
+    if !p.try_exists()? {
         return Ok(None);
     }
     let p = private_dir()?;
-    let m = fs::symlink_metadata(&p)?;
+    let file = fs::File::from(
+        open(
+            &p,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|_| anyhow!("无法安全读取本工具的会话"))?,
+    );
+    let m = file.metadata()?;
     ensure!(
-        m.is_file() && m.permissions().mode() & 0o077 == 0 && m.len() < 8192,
+        m.is_file()
+            && m.uid() == rustix::process::geteuid().as_raw()
+            && m.nlink() == 1
+            && m.permissions().mode() & 0o077 == 0
+            && m.len() < 8192,
         "会话文件权限或类型不安全"
     );
-    Ok(Some(parse_cookie(&fs::read_to_string(p)?)?))
+    let mut value = String::new();
+    file.take(8192).read_to_string(&mut value)?;
+    ensure!(value.len() < 8192, "会话文件过大");
+    Ok(Some(parse_cookie(&value)?))
 }
 #[cfg(not(unix))]
 pub fn load() -> Result<Option<String>> {
